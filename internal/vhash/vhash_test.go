@@ -407,3 +407,58 @@ func TestExtractAtError(t *testing.T) {
 		t.Fatal("expected an error from a failing ffmpeg run")
 	}
 }
+
+func TestExtractSingle(t *testing.T) {
+	ff := &seekFF{frameFor: func(string, float64) []byte {
+		return patternFrame(7)
+	}}
+	h, err := ExtractSingle(ff, "ffmpeg", "/x/poster.jpg")
+	if err != nil {
+		t.Fatalf("ExtractSingle: %v", err)
+	}
+	if h != FrameHash(patternFrame(7)) {
+		t.Error("signature does not match the decoded frame")
+	}
+	if len(ff.calls) != 1 {
+		t.Fatalf("got %d ffmpeg calls, want one", len(ff.calls))
+	}
+	// a picture needs no seek: the input comes directly, one frame and the
+	// grayscale downscale are requested, output goes to stdout
+	args := ff.calls[0].args
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-ss" {
+			t.Errorf("a picture must not be seeked, got %v", args)
+		}
+	}
+	for _, pair := range [][2]string{
+		{"-frames:v", "1"},
+		{"-vf", "scale=32:32,format=gray"},
+		{"-f", "rawvideo"},
+	} {
+		found := false
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == pair[0] && args[i+1] == pair[1] {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("args missing %q %q: %v", pair[0], pair[1], args)
+		}
+	}
+	if !strings.HasSuffix(args[len(args)-1], "pipe:1") {
+		t.Errorf("frames must be read from stdout, got %v", args)
+	}
+}
+
+func TestExtractSingleNoFrame(t *testing.T) {
+	ff := &seekFF{frameFor: func(string, float64) []byte { return nil }}
+	if _, err := ExtractSingle(ff, "ffmpeg", "/x/poster.jpg"); err == nil || !strings.Contains(err.Error(), "no frame") {
+		t.Fatalf("a picture without a frame must error, got %v", err)
+	}
+}
+
+func TestExtractSingleError(t *testing.T) {
+	if _, err := ExtractSingle(&failingSeekFF{}, "ffmpeg", "/x/poster.jpg"); err == nil {
+		t.Fatal("expected an error from a failing ffmpeg run")
+	}
+}

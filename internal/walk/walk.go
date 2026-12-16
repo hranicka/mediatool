@@ -15,11 +15,28 @@ import (
 // bash hevc-convert.sh handled (.mts, .avi, .mpg, ...).
 var Extensions = []string{".mkv", ".mp4", ".avi", ".mpg", ".mpeg", ".mts", ".m2ts", ".mov", ".ts", ".wmv"}
 
+// ImageExtensions lists the still-picture extensions the walk picks up:
+// the poster/fanart formats a media library carries. Animated formats
+// (.gif) stay out — a single-frame signature would misrepresent them.
+var ImageExtensions = []string{".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
 // IsMedia reports whether a file extension (compared case-insensitively)
 // is a media extension the walk picks up.
 func IsMedia(ext string) bool {
 	ext = strings.ToLower(ext)
 	for _, e := range Extensions {
+		if ext == e {
+			return true
+		}
+	}
+	return false
+}
+
+// IsImage reports whether a file extension (compared case-insensitively)
+// is a still-picture extension the walk picks up.
+func IsImage(ext string) bool {
+	ext = strings.ToLower(ext)
+	for _, e := range ImageExtensions {
 		if ext == e {
 			return true
 		}
@@ -35,6 +52,15 @@ func IsMedia(ext string) bool {
 func Media(dir string) ([]string, error) {
 	return walkAll(dir, func(path string, _ fs.DirEntry) bool {
 		return IsMedia(filepath.Ext(path))
+	})
+}
+
+// Images returns the paths of still-picture files under dir with the same
+// rules as Media: case-insensitive extensions, ._ files and .old backups
+// excluded, sorted.
+func Images(dir string) ([]string, error) {
+	return walkAll(dir, func(path string, _ fs.DirEntry) bool {
+		return IsImage(filepath.Ext(path))
 	})
 }
 

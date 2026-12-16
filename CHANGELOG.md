@@ -39,6 +39,19 @@
   longer requires `-apply`; group headers print the verified fraction. The
   denser grid tightens the shift tolerance: copies whose samples drift
   across scene boundaries no longer group.
+- **`dedup` covers pictures** — the walk also picks up still images
+  (`.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.tif`, `.tiff`,
+  case-insensitive; animated `.gif` stays out, a single-frame signature
+  would misrepresent it): each picture contributes one whole-frame
+  perceptual hash and two pictures are duplicates when those hashes sit
+  within `-max-dist` — the same per-frame criterion as the video screen.
+  Pictures pair only with pictures (a video never groups with a poster
+  resembling one of its shots), the denser verify grid has no meaning for
+  a single frame so a screened picture pair is the final verdict, and the
+  no-duration note no longer counts pictures. Picture signatures cache
+  under their own key, `-apply` renames the lower-quality picture copies to
+  `.old` exactly like video copies, and the keeper ranking falls back to
+  pixel count and then file size.
 - **`align` timing reworked: one robust shared-speed map instead of a
   piecewise guess** — dubs and originals are the same edit up to one
   global speed difference (PAL speedup, NTSC transfers, either

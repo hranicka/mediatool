@@ -125,6 +125,13 @@ func videoJSON(codec string, w, h int, dur string) string {
 	return fmt.Sprintf(`{"streams":[{"index":0,"codec_name":"%s","codec_type":"video","width":%d,"height":%d,"disposition":{"attached_pic":0}}],"format":{"duration":"%s","size":"1000","bit_rate":"1"}}`, codec, w, h, dur)
 }
 
+// imageJSON answers ffprobe for a still picture: a single video stream
+// with an image codec (mjpeg for jpg, png) and no container duration —
+// the timeline pictures do not carry.
+func imageJSON(codec string, w, h int) string {
+	return fmt.Sprintf(`{"streams":[{"index":0,"codec_name":"%s","codec_type":"video","width":%d,"height":%d,"pix_fmt":"yuvj444p","disposition":{"attached_pic":0}}],"format":{"size":"1000"}}`, codec, w, h)
+}
+
 // testProfile drives videoProfileJSON for the technical-profile tests.
 type testProfile struct {
 	w, h                          int
@@ -277,6 +284,303 @@ func TestDedupRunAll(t *testing.T) {
 	}
 	if sources["unrelated.mkv"] != 0 || sources["audio-only.mkv"] != 0 {
 		t.Errorf("unpaired files must not be sampled: %v", sources)
+	}
+}
+
+// TestDedupImages pins picture support: two encodes of one picture group
+// (the larger file keeps), an unrelated picture stays out, pictures carry
+// no duration column and cost exactly one decode each; the no-duration
+// note must not count them (they have no timeline by design).
+func TestDedupImages(t *testing.T) {
+	dir := t.TempDir()
+	best := filepath.Join(dir, "poster.jpg")
+	low := filepath.Join(dir, "fanart.png")
+	other := filepath.Join(dir, "unrelated.jpg")
+	writeFile(t, best, 2_000)
+	writeFile(t, low, 1_000)
+	writeFile(t, other, 500)
+
+	ff := &fakeFF{probeFor: func(src string) (string, bool) {
+		switch filepath.Base(src) {
+		case "poster.jpg":
+			return imageJSON("mjpeg", 1920, 1080), true
+		case "fanart.png":
+			return imageJSON("png", 1920, 1080), true
+		default:
+			return imageJSON("mjpeg", 1280, 720), true
+		}
+	}, frameFor: func(src string, _ float64) []byte {
+		if filepath.Base(src) == "unrelated.jpg" {
+			return patternFrame(43)
+		}
+		return patternFrame(42)
+	}}
+
+	// the no-duration note goes to stderr (rep.Note); capture it via a pipe
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStderr := os.Stderr
+	os.Stderr = errW
+	out := &bytes.Buffer{}
+	tl := newDedupTool(dir, ff, out, Config{})
+	runErr := tl.runAll()
+	errW.Close()
+	os.Stderr = oldStderr
+	note, _ := io.ReadAll(errR)
+	if runErr != nil {
+		t.Fatalf("runAll: %v (out: %s)", runErr, out.String())
+	}
+
+	got := out.String()
+	if !strings.Contains(got, "Duplicate content group #1: 2 files") {
+		t.Errorf("the two picture encodes must group: %s", got)
+	}
+	if !strings.Contains(got, "keep "+best) || !strings.Contains(got, "dup  "+low) {
+		t.Errorf("the larger picture must be keeper, got: %s", got)
+	}
+	if strings.Contains(got, "unrelated.jpg") {
+		t.Errorf("the unrelated picture must not appear at all: %s", got)
+	}
+	if !strings.Contains(got, "(1920x1080 mjpeg, -, ") || !strings.Contains(got, "(1920x1080 png, -, ") {
+		t.Errorf("pictures must carry no duration column: %s", got)
+	}
+	if strings.Contains(string(note), "no container duration") {
+		t.Errorf("pictures must not count towards the no-duration note: %s", note)
+	}
+	// every picture pays exactly one decode
+	sources := ff.seekSources()
+	if sources["poster.jpg"] != 1 || sources["fanart.png"] != 1 || sources["unrelated.jpg"] != 1 {
+		t.Errorf("each picture must cost one decode, got %v", sources)
+	}
+}
+
+// TestDedupImagesNeverPairWithVideos pins the kind boundary: a picture
+// whose hash collides with the video frames at the comparison position
+// (a poster matching a film's shot) must not group with it — videos and
+// pictures form separate same-kind groups even when every hash collides.
+func TestDedupImagesNeverPairWithVideos(t *testing.T) {
+	dir := t.TempDir()
+	v1 := filepath.Join(dir, "v1.mkv")
+	v2 := filepath.Join(dir, "v2.mkv")
+	img1 := filepath.Join(dir, "poster.jpg")
+	img2 := filepath.Join(dir, "fanart.png")
+	writeFile(t, v1, 2_000)
+	writeFile(t, v2, 1_000)
+	writeFile(t, img1, 2_000)
+	writeFile(t, img2, 1_000)
+
+	// videos: one content-rich frame per 20 s region (distinct screen and
+	// dense samples, trusted background); pictures: the region-0 frame —
+	// the position where both grids start — so every cross-kind comparison
+	// collides there. Without the kind rule the four files would form one
+	// group.
+	videos := contentFrames(map[string]int{"v1.mkv": 1, "v2.mkv": 1}, 20)
+	isPicture := func(src string) bool {
+		base := filepath.Base(src)
+		return base == "poster.jpg" || base == "fanart.png"
+	}
+	ff := &fakeFF{probeFor: func(src string) (string, bool) {
+		switch filepath.Base(src) {
+		case "poster.jpg":
+			return imageJSON("mjpeg", 1920, 1080), true
+		case "fanart.png":
+			return imageJSON("png", 1920, 1080), true
+		default:
+			return videoJSON("h264", 1920, 1080, "200.0"), true
+		}
+	}, frameFor: func(src string, t float64) []byte {
+		if isPicture(src) {
+			return patternFrame(1000) // region 0, where both grids start
+		}
+		return videos(src, t)
+	}}
+
+	out := &bytes.Buffer{}
+	tl := newDedupTool(dir, ff, out, Config{})
+	if err := tl.runAll(); err != nil {
+		t.Fatalf("runAll: %v", err)
+	}
+	got := out.String()
+	// split the report into group blocks: each must be same-kind
+	var blocks []string
+	var cur []string
+	for _, line := range strings.Split(got, "\n") {
+		if strings.HasPrefix(line, "Duplicate content group #") {
+			if cur != nil {
+				blocks = append(blocks, strings.Join(cur, "\n"))
+			}
+			cur = []string{line}
+			continue
+		}
+		if cur != nil {
+			cur = append(cur, line)
+		}
+	}
+	if cur != nil {
+		blocks = append(blocks, strings.Join(cur, "\n"))
+	}
+	if len(blocks) != 2 {
+		t.Fatalf("expected two same-kind groups, got %d:\n%s", len(blocks), got)
+	}
+	videoBlock, pictureBlock := -1, -1
+	for i, b := range blocks {
+		hasVideo := strings.Contains(b, ".mkv")
+		hasPicture := strings.Contains(b, ".jpg") || strings.Contains(b, ".png")
+		switch {
+		case hasVideo && !hasPicture:
+			videoBlock = i
+		case hasPicture && !hasVideo:
+			pictureBlock = i
+		default:
+			t.Errorf("group block mixes pictures with videos:\n%s", b)
+		}
+	}
+	if videoBlock < 0 || pictureBlock < 0 {
+		t.Fatalf("missing a video or a picture group:\n%s", got)
+	}
+	sources := ff.seekSources()
+	if sources["v1.mkv"] != defaultFrames+defaultVerifyFrames || sources["v2.mkv"] != defaultFrames+defaultVerifyFrames {
+		t.Errorf("videos must be screened and verified, got %v", sources)
+	}
+	if sources["poster.jpg"] != 1 || sources["fanart.png"] != 1 {
+		t.Errorf("pictures must cost one decode each, got %v", sources)
+	}
+}
+
+// TestDedupImageApplyRenames pins that -apply treats picture losers like
+// video copies: the lower-quality picture is renamed to .old, the keeper
+// stays.
+func TestDedupImageApplyRenames(t *testing.T) {
+	dir := t.TempDir()
+	best := filepath.Join(dir, "poster.jpg")
+	low := filepath.Join(dir, "fanart.png")
+	writeFile(t, best, 2_000)
+	writeFile(t, low, 1_000)
+	same := func(string, float64) []byte { return patternFrame(42) }
+	ff := &fakeFF{probeFor: func(src string) (string, bool) {
+		if filepath.Base(src) == "poster.jpg" {
+			return imageJSON("mjpeg", 1920, 1080), true
+		}
+		return imageJSON("png", 1920, 1080), true
+	}, frameFor: same}
+	out := &bytes.Buffer{}
+	tl := newDedupTool(dir, ff, out, Config{Apply: true})
+	if err := tl.runAll(); err != nil {
+		t.Fatalf("runAll: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "renamed "+low+" -> "+low+".old") {
+		t.Errorf("picture loser must be renamed: %s", got)
+	}
+	if _, err := os.Stat(low); !os.IsNotExist(err) {
+		t.Errorf("loser must be renamed away: %v", err)
+	}
+	if _, err := os.Stat(best); err != nil {
+		t.Errorf("keeper must remain: %v", err)
+	}
+	if _, err := os.Stat(best + ".old"); !os.IsNotExist(err) {
+		t.Errorf("keeper must not get a .old backup: %v", err)
+	}
+}
+
+// TestDedupImageCacheReuse pins the picture signatures' cache: the second
+// run reads the cached whole-frame hashes and touches ffmpeg not at all.
+func TestDedupImageCacheReuse(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.jpg")
+	b := filepath.Join(dir, "b.png")
+	writeFile(t, a, 2_000)
+	writeFile(t, b, 1_000)
+	same := func(string, float64) []byte { return patternFrame(42) }
+	newFF := func() *fakeFF {
+		return &fakeFF{probeFor: func(src string) (string, bool) {
+			if filepath.Base(src) == "a.jpg" {
+				return imageJSON("mjpeg", 1920, 1080), true
+			}
+			return imageJSON("png", 1920, 1080), true
+		}, frameFor: same}
+	}
+	cacheDir := t.TempDir()
+
+	ff1 := newFF()
+	out1 := &bytes.Buffer{}
+	tl1 := newDedupTool(dir, ff1, out1, Config{CacheDir: cacheDir})
+	if err := tl1.runAll(); err != nil {
+		t.Fatalf("first runAll: %v", err)
+	}
+	if ff1.seekCount() != 2 {
+		t.Fatalf("first run must decode both pictures once each, got %d seeks", ff1.seekCount())
+	}
+
+	ff2 := newFF()
+	out2 := &bytes.Buffer{}
+	tl2 := newDedupTool(dir, ff2, out2, Config{CacheDir: cacheDir})
+	if err := tl2.runAll(); err != nil {
+		t.Fatalf("second runAll: %v", err)
+	}
+	if ff2.seekCount() != 0 {
+		t.Errorf("second run must be served entirely from the cache, got %d seeks", ff2.seekCount())
+	}
+	if out2.String() != out1.String() {
+		t.Errorf("cached run must report the same result:\n%s\nvs\n%s", out1.String(), out2.String())
+	}
+}
+
+// TestMatchRowNeverPairsAcrossKinds pins the kind rule at its source: a
+// video and a picture with identical hashes must not pair, even though the
+// positional comparison alone would pass them.
+func TestMatchRowNeverPairsAcrossKinds(t *testing.T) {
+	h := constantHash(0xAA)
+	items := []item{
+		{path: "/x/a.mkv", hashes: [][vhash.HashLen]byte{h}, bg: 500},
+		{path: "/x/b.jpg", isImage: true, hashes: [][vhash.HashLen]byte{h}, bg: -1},
+	}
+	tl := &tool{cfg: &Config{MinMatch: 0.8, MaxDist: 0.15, Tolerance: 5}}
+	maxDist := 0.15
+	maxBits := int(maxDist * float64(vhash.HashLen) * 8)
+	if got := tl.matchRow(items, 0, maxBits); len(got) != 0 {
+		t.Errorf("a video must never pair with a picture: %v", got)
+	}
+	// same-kind pairs with the identical hash still pair
+	items[1].isImage = false
+	if got := tl.matchRow(items, 0, maxBits); len(got) != 1 {
+		t.Errorf("the same-kind identical pair must pair: %v", got)
+	}
+}
+
+// TestDedupImageWithDurationBypassesTheGrid pins the bogus-duration case:
+// ffprobe reports a tiny container duration for mjpeg pictures, which
+// would make them duration candidates and run them through both the seek
+// grid and the picture path — they must take the single-frame picture
+// path exactly once and show no duration in the report.
+func TestDedupImageWithDurationBypassesTheGrid(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.jpg")
+	b := filepath.Join(dir, "b.jpg")
+	writeFile(t, a, 2_000)
+	writeFile(t, b, 1_000)
+	same := func(string, float64) []byte { return patternFrame(42) }
+	ff := &fakeFF{probeFor: func(string) (string, bool) {
+		// the 0.04 s container duration ffprobe reports for mjpeg images
+		return `{"streams":[{"index":0,"codec_name":"mjpeg","codec_type":"video","width":640,"height":480,"pix_fmt":"yuvj444p","disposition":{"attached_pic":0}}],"format":{"duration":"0.040000","size":"1000"}}`, true
+	}, frameFor: same}
+	out := &bytes.Buffer{}
+	tl := newDedupTool(dir, ff, out, Config{})
+	if err := tl.runAll(); err != nil {
+		t.Fatalf("runAll: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "Duplicate content group #1: 2 files") {
+		t.Errorf("the pictures must group: %s", got)
+	}
+	if !strings.Contains(got, "(640x480 mjpeg, -, ") {
+		t.Errorf("pictures must carry no duration column: %s", got)
+	}
+	sources := ff.seekSources()
+	if sources["a.jpg"] != 1 || sources["b.jpg"] != 1 {
+		t.Errorf("each picture must take the single-frame path once, got %v", sources)
 	}
 }
 
@@ -562,13 +866,14 @@ func TestDedupFlagValidation(t *testing.T) {
 func TestCandidateIndicesWithMissingDuration(t *testing.T) {
 	items := []item{
 		{path: "a", duration: 100, hasDur: true},
-		{path: "b", duration: 101, hasDur: true}, // compatible with a
-		{path: "c", duration: 300, hasDur: true}, // incompatible with a and b
-		{path: "d", hasDur: false},               // no duration: never sampled
+		{path: "b", duration: 101, hasDur: true},                     // compatible with a
+		{path: "c", duration: 300, hasDur: true},                     // incompatible with a and b
+		{path: "d", hasDur: false},                                   // no duration: never sampled
+		{path: "e.jpg", isImage: true, duration: 0.04, hasDur: true}, // picture: own path, never a candidate
 	}
 	got := candidateIndices(items, 5)
 	if len(got) != 2 || got[0] != 0 || got[1] != 1 {
-		t.Errorf("got %v, want [0 1] (only the compatible pair; duration-less items stay out)", got)
+		t.Errorf("got %v, want [0 1] (only the compatible pair; duration-less items and pictures stay out)", got)
 	}
 }
 

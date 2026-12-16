@@ -158,8 +158,9 @@ mediatool dedup [-frames 10] [-min-match 0.8] [-max-dist 0.15]
 ```
 
 Finds media files that carry the **same content** across the library —
-different encodes, sizes, extensions or names of one movie or episode,
-`.old` backups excluded. The comparison runs in two cheap stages:
+different encodes, sizes, extensions or names of one movie or episode, and
+still pictures (posters, fanart) among themselves. `.old` backups excluded.
+The comparison runs in two cheap stages:
 
 1. **Screen** — only files whose durations are within `-tolerance` percent
    (10 s floor) pair up, each is sampled at `-frames` evenly spread
@@ -191,12 +192,25 @@ directory), keyed by file and frame count: an interrupted run resumes where
 it stopped and a repeat run (report, then `-apply`) skips ffmpeg entirely.
 `-no-cache` opts out.
 
+**Pictures** join the walk as still images (`.jpg`, `.jpeg`, `.png`,
+`.webp`, `.bmp`, `.tif`, `.tiff`, case-insensitive; animated `.gif` stays
+out — a single-frame signature would misrepresent it). Each picture
+contributes one whole-frame signature, and two pictures are duplicates
+when those hashes sit within `-max-dist` — the same per-frame criterion as
+the video screen. Pictures pair only with pictures: a video never groups
+with a poster resembling one of its shots, and the denser verify grid has
+no meaning for a single frame, so a screened picture pair is the final
+verdict. Picture signatures cache under their own key, and the keeper
+ranking falls back to pixel count and then file size (bitrate, audio and
+subtitles carry no signal for a picture).
+
 The fast path matches re-encodes of one edit: copies with shifted starts,
 different cuts or framerate variants can drift off the sample positions
 and be missed — the denser verify grid tightens that tolerance further,
-part of the price of the strictness. Files without a container duration
-have no timeline to spread the samples over and stay out of the comparison
-(the run notes them).
+part of the price of the strictness. Video files without a container
+duration have no timeline to spread the samples over and stay out of the
+comparison (the run notes them); pictures have no timeline by design and
+are compared as single frames.
 
 By default the run is a read-only report: it groups the matches, marks the
 suggested keeper and totals the reclaimable space — deletion stays manual.

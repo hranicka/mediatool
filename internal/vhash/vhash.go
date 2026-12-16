@@ -3,10 +3,12 @@
 // and thresholded against its own median. The signatures are robust
 // against encoder noise, brightness shifts and resolution changes, so
 // re-encodes of the same scene hash nearly identically while different
-// scenes stay far apart. Two sampling strategies are offered: Extract
+// scenes stay far apart. Three sampling strategies are offered: Extract
 // decodes the whole file at a fixed interval (align's dense timeline),
-// while ExtractAt fast-seeks to individual timestamps (dedup's cheap
-// whole-file overview) — both port pieces of the align_audio.py scheme.
+// ExtractAt fast-seeks to individual timestamps (dedup's cheap
+// whole-file overview) and ExtractSingle hashes the one frame of a still
+// picture (dedup's image signature) — all porting pieces of the
+// align_audio.py scheme.
 package vhash
 
 import (
@@ -154,6 +156,26 @@ func extractFrameAt(r run.Runner, ffmpegBin, path string, t float64) ([HashLen]b
 	}
 	if len(raw) < FrameLen {
 		return zero, fmt.Errorf("no frame at %gs", t)
+	}
+	return FrameHash(raw[:FrameLen]), nil
+}
+
+// ExtractSingle hashes the one frame a still picture carries: a single
+// decode without a seek (there is no timeline to position a sample on).
+// It is the whole evidence an image contributes to the dedup comparison.
+func ExtractSingle(r run.Runner, ffmpegBin, path string) ([HashLen]byte, error) {
+	var zero [HashLen]byte
+	args := []string{"-v", "error", "-nostdin",
+		"-i", path,
+		"-frames:v", "1", "-an", "-sn", "-dn",
+		"-vf", fmt.Sprintf("scale=%d:%d,format=gray", Side, Side),
+		"-f", "rawvideo", "pipe:1"}
+	raw, err := r.Output(ffmpegBin, args...)
+	if err != nil {
+		return zero, fmt.Errorf("cannot decode picture: %w", err)
+	}
+	if len(raw) < FrameLen {
+		return zero, fmt.Errorf("no frame in picture")
 	}
 	return FrameHash(raw[:FrameLen]), nil
 }

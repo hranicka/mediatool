@@ -23,6 +23,70 @@ func TestIsMedia(t *testing.T) {
 	}
 }
 
+func TestIsImage(t *testing.T) {
+	for _, ext := range ImageExtensions {
+		if !IsImage(ext) {
+			t.Errorf("IsImage(%q) must be true", ext)
+		}
+		if !IsImage(strings.ToUpper(ext)) {
+			t.Errorf("IsImage(%q) must be case-insensitive", ext)
+		}
+		if IsMedia(ext) {
+			t.Errorf("IsImage(%q) must not be a media extension", ext)
+		}
+	}
+	for _, ext := range []string{"", ".txt", ".nfo", ".mkv", ".gif"} {
+		if IsImage(ext) {
+			t.Errorf("IsImage(%q) must be false", ext)
+		}
+	}
+}
+
+func TestImages(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "fanart")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{
+		"poster.jpg",
+		filepath.Join("fanart", "cover.PNG"), // case-insensitive - picked up
+		"disc.png.old",                       // backup - excluded
+		"anim.gif",                           // animated - excluded
+		"notes.txt",                          // not a picture - excluded
+		"._poster.jpg",                       // AppleDouble - excluded
+		"movie.mkv",                          // video - excluded
+	}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := Images(dir)
+	if err != nil {
+		t.Fatalf("Images: %v", err)
+	}
+	want := []string{
+		filepath.Join(dir, "fanart", "cover.PNG"),
+		filepath.Join(dir, "poster.jpg"),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}
+
+func TestImagesMissingDir(t *testing.T) {
+	if _, err := Images(filepath.Join(t.TempDir(), "nope")); err == nil {
+		t.Fatal("expected error for missing directory")
+	}
+}
+
 func TestMedia(t *testing.T) {
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "season 1")

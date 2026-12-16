@@ -10,9 +10,13 @@
 // lookalikes collide; -force includes it anyway). So the tool reports
 // same-media-different-encode pairs and not same-genre lookalikes. Copies
 // with shifted starts, different cuts or framerate variants may be missed
-// — that is the price of the fast path. By default it is a read-only
-// report; with -apply every lower-quality copy in each group is renamed to
-// <file>.old. .old backups never enter the walk and deletion stays manual.
+// — that is the price of the fast path. Still pictures join the walk too:
+// each contributes one whole-frame signature, two pictures are duplicates
+// when those hashes agree within -max-dist, and a picture never pairs with
+// a video (the denser verify grid has no meaning for a single frame). By
+// default it is a read-only report; with -apply every lower-quality copy
+// in each group is renamed to <file>.old. .old backups never enter the
+// walk and deletion stays manual.
 package dedup
 
 import (
@@ -76,6 +80,7 @@ type tool struct {
 type item struct {
 	path           string
 	size           int64
+	isImage        bool // still picture: one whole-frame signature, no timeline
 	duration       float64
 	hasDur         bool
 	width          int
@@ -204,6 +209,11 @@ func (t *tool) runAll() error {
 	if err != nil {
 		return err
 	}
+	pictures, err := walk.Images(t.cfg.Dir)
+	if err != nil {
+		return err
+	}
+	files = append(files, pictures...)
 	t.rep.Found(len(files))
 
 	// phase 1: cheap metadata for every file
@@ -257,10 +267,17 @@ func (t *tool) probeItem(path string) (item, error) {
 	if err != nil {
 		return item{}, fmt.Errorf("cannot probe: %v", err)
 	}
+	isImage := walk.IsImage(filepath.Ext(path))
 	byType := info.ByType()
 	videos := byType[probe.TypeVideo]
 	var video *probe.Typed
 	for i := range videos {
+		if isImage {
+			// the picture's own stream: mjpeg/png are exactly the codecs
+			// IsCoverArt rejects when looking for real video
+			video = &videos[i]
+			break
+		}
 		if !media.IsCoverArt(videos[i].Stream) {
 			video = &videos[i]
 			break
@@ -272,6 +289,8 @@ func (t *tool) probeItem(path string) (item, error) {
 	overallBitRate, _ := strconv.Atoi(info.Format.BitRate)
 	it := item{
 		path:           path,
+		isImage:        isImage,
+		bg:             -1, // unknown until the signatures are sampled
 		width:          video.Stream.Width,
 		height:         video.Stream.Height,
 		hdr:            hdrRank(info, video.Stream),
@@ -442,10 +461,48 @@ func (t *tool) hashFrames(it *item, k, n, frames int) ([][vhash.HashLen]byte, bo
 	return hashes, false, nil
 }
 
-// extract hashes the frame signatures of every candidate item; a failed
-// extraction surfaces as a note and leaves the item out of the pairing.
+// imageCacheKey namespaces the cached single-frame picture signatures; the
+// version tag keeps a changed hash from reusing old entries.
+func imageCacheKey() string {
+	return "dedup:image:v1"
+}
+
+// hashImage returns the item's whole-frame signature, from the cache or by
+// decoding the picture; k/n drive the progress line only.
+func (t *tool) hashImage(it *item, k, n int) ([vhash.HashLen]byte, bool, error) {
+	key := imageCacheKey()
+	if t.cacheEnabled() {
+		if hashes, ok := t.cache.LoadKey(it.path, key); ok && len(hashes) == 1 {
+			t.phase("hashing %d/%d %s (using cached frame)", k, n, filepath.Base(it.path))
+			return hashes[0], true, nil
+		}
+	}
+	t.phase("hashing %d/%d %s (1 frame)", k, n, filepath.Base(it.path))
+	h, err := vhash.ExtractSingle(t.r, t.ffmpegBin, it.path)
+	if err != nil {
+		return [vhash.HashLen]byte{}, false, err
+	}
+	if t.cacheEnabled() {
+		if err := t.cache.StoreKey(it.path, key, [][vhash.HashLen]byte{h}); err != nil {
+			slog.Warn("cannot write the frame cache", "path", it.path, "err", err)
+		}
+	}
+	return h, false, nil
+}
+
+// extract hashes the frame signatures of every candidate: the video
+// candidates on the screen grid, the still pictures as one whole-frame
+// signature each. A failed extraction surfaces as a note and leaves the
+// item out of the pairing.
 func (t *tool) extract(items []item, candidates []int) {
-	workers := min(t.jobs(), len(candidates))
+	var pictures []int
+	for i := range items {
+		if items[i].isImage {
+			pictures = append(pictures, i)
+		}
+	}
+	total := len(candidates) + len(pictures)
+	workers := min(t.jobs(), total)
 	if workers <= 0 {
 		return
 	}
@@ -457,19 +514,31 @@ func (t *tool) extract(items []item, candidates []int) {
 			defer wg.Done()
 			for {
 				k := int(next.Add(1)) - 1
-				if k >= len(candidates) {
+				if k >= total {
 					return
 				}
-				idx := candidates[k]
+				if k < len(candidates) {
+					idx := candidates[k]
+					it := &items[idx]
+					hashes, cached, err := t.hashFrames(it, k+1, total, t.cfg.Frames)
+					if err != nil {
+						t.note(fmt.Sprintf("note: %s: %v", it.path, err))
+						continue
+					}
+					it.hashes = hashes
+					it.bg = vhash.BackgroundDistance(hashes, bgMinFrames(*it, t.cfg.Frames), 200)
+					slog.Debug("signatures", "path", it.path, "frames", len(hashes), "background", it.bg, "cached", cached)
+					continue
+				}
+				idx := pictures[k-len(candidates)]
 				it := &items[idx]
-				hashes, cached, err := t.hashFrames(it, k+1, len(candidates), t.cfg.Frames)
+				h, cached, err := t.hashImage(it, k+1, total)
 				if err != nil {
 					t.note(fmt.Sprintf("note: %s: %v", it.path, err))
 					continue
 				}
-				it.hashes = hashes
-				it.bg = vhash.BackgroundDistance(hashes, bgMinFrames(*it, t.cfg.Frames), 200)
-				slog.Debug("signatures", "path", it.path, "frames", len(hashes), "background", it.bg, "cached", cached)
+				it.hashes = [][vhash.HashLen]byte{h}
+				slog.Debug("signatures", "path", it.path, "frames", 1, "cached", cached)
 			}
 		}()
 	}
@@ -506,12 +575,14 @@ func bgTrustworthy(it item) bool {
 // backgrounds are trustworthy (unless -force) and the dense positional
 // fraction reaches -verify-match. The cheap screen on low-detail content
 // can pass lookalikes; the dense grid plus the background gate is what
-// keeps them out. Members the background gate rejects (without -force)
-// skip the dense extraction — no pair containing them can survive. Groups
-// form from verified pairs only, and the dense signatures replace the
-// screening ones on the items so the report shows the verified fraction.
-// A member whose dense extraction fails drops out of every pair it belongs
-// to.
+// keeps them out. Picture pairs carry their whole evidence in the single
+// frame the screen compared — no denser grid exists for them — and skip
+// both the gate and the dense extraction. Members the background gate
+// rejects (without -force) skip the dense extraction — no pair containing
+// them can survive. Groups form from verified pairs only, and the dense
+// signatures replace the screening ones on the items so the report shows
+// the verified fraction. A member whose dense extraction fails drops out
+// of every pair it belongs to.
 func (t *tool) verifyPairs(items []item, pairs [][2]int) [][2]int {
 	if len(pairs) == 0 {
 		return nil
@@ -525,7 +596,7 @@ func (t *tool) verifyPairs(items []item, pairs [][2]int) [][2]int {
 			continue // gate-rejected members would pay for nothing
 		}
 		for _, m := range p {
-			if !seen[m] {
+			if !seen[m] && !items[m].isImage {
 				seen[m] = true
 				members = append(members, m)
 			}
@@ -562,6 +633,12 @@ func (t *tool) verifyPairs(items []item, pairs [][2]int) [][2]int {
 	rejectedSelf, rejectedWeak := 0, 0
 	for _, p := range pairs {
 		a, b := &items[p[0]], &items[p[1]]
+		if a.isImage && b.isImage {
+			// one frame is the whole evidence: the screen's distance
+			// criterion decided it, there is no denser grid to re-sample
+			verified = append(verified, p)
+			continue
+		}
 		if !t.cfg.Force && (!bgTrustworthy(*a) || !bgTrustworthy(*b)) {
 			rejectedSelf++
 			continue
@@ -592,7 +669,9 @@ func (t *tool) verifyPairs(items []item, pairs [][2]int) [][2]int {
 
 // matchPairs screens every pair of signature-bearing items on the cheap
 // grid, parallelizing across the outer (driver) rows while preserving
-// deterministic pair order; verifyPairs decides the survivors.
+// deterministic pair order; verifyPairs decides the survivors. A picture
+// pair's "grid" is its single whole frame: the screen passes it exactly
+// when the two hashes sit within -max-dist of each other.
 func (t *tool) matchPairs(items []item) [][2]int {
 	maxBits := int(t.cfg.MaxDist * vhash.HashLen * 8)
 	workers := min(t.jobs(), len(items))
@@ -636,9 +715,13 @@ func (t *tool) matchRow(items []item, i, maxBits int) [][2]int {
 		if len(items[j].hashes) == 0 {
 			continue
 		}
-		if !compatibleDuration(items[i], items[j], t.cfg.Tolerance) {
+		if items[i].isImage != items[j].isImage {
+			continue // a picture never pairs with a video
+		}
+		if !items[i].isImage && !compatibleDuration(items[i], items[j], t.cfg.Tolerance) {
 			// transitive candidates may still be mutually incompatible
-			// (A-B and B-C within tolerance, A-C not)
+			// (A-B and B-C within tolerance, A-C not); the duration
+			// tolerance means nothing for pictures
 			continue
 		}
 		frac := positionalFraction(items[i].hashes, items[j].hashes, maxBits)
@@ -698,8 +781,12 @@ func (t *tool) report(items []item, groups [][]int, elapsed time.Duration) {
 			if k == 0 {
 				tag = "keep"
 			}
+			dur := "-" // pictures carry no timeline, whatever ffprobe says
+			if items[m].hasDur && !items[m].isImage {
+				dur = clock(items[m].duration)
+			}
 			t.rep.Raw(ui.Neutral, "  %-5s%s (%dx%d %s, %s, %s)\n", tag, items[m].path,
-				items[m].width, items[m].height, items[m].codec, clock(items[m].duration), media.HumanBytes(items[m].size))
+				items[m].width, items[m].height, items[m].codec, dur, media.HumanBytes(items[m].size))
 		}
 		if t.applied != nil {
 			if gi < len(t.applied.renames) {
@@ -998,13 +1085,13 @@ func sortMembers(items []item, members []int) {
 	})
 }
 
-// countWithoutDuration returns how many items ffprobe could not produce a
-// container duration for; each of them pairs with everything, so the note
-// explains why the run may hash the whole library.
+// countWithoutDuration returns how many video items ffprobe could not
+// produce a container duration for; still pictures have no timeline by
+// design (they carry one frame, not a sampled one) and do not count.
 func countWithoutDuration(items []item) int {
 	n := 0
 	for i := range items {
-		if !items[i].hasDur {
+		if !items[i].hasDur && !items[i].isImage {
 			n++
 		}
 	}
@@ -1014,15 +1101,16 @@ func countWithoutDuration(items []item) int {
 // candidateIndices marks items with at least one duration-compatible peer;
 // only those pay for frame extraction. Items without a usable duration are
 // never sampled (there is no timeline to spread the frames over), so they
-// stay out of the comparison entirely.
+// stay out of the comparison entirely; still pictures are sampled through
+// their own single-frame path regardless of any bogus container duration.
 func candidateIndices(items []item, tolPct float64) []int {
 	compatible := make([]bool, len(items))
 	for i := range items {
-		if !items[i].hasDur {
+		if items[i].isImage || !items[i].hasDur {
 			continue
 		}
 		for j := i + 1; j < len(items); j++ {
-			if !items[j].hasDur {
+			if items[j].isImage || !items[j].hasDur {
 				continue
 			}
 			if compatibleDuration(items[i], items[j], tolPct) {
