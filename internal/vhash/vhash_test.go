@@ -3,8 +3,11 @@ package vhash
 import (
 	"errors"
 	"io"
+	"math"
 	"math/rand"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -265,5 +268,142 @@ func TestExtractArgsSequence(t *testing.T) {
 	}
 	if !strings.HasSuffix(ff.frameArgs[0][len(ff.frameArgs[0])-1], "pipe:1") {
 		t.Errorf("frames must be read from stdout, got %v", ff.frameArgs[0])
+	}
+}
+
+// seekFF answers single-frame grabs keyed by the seek time of each call.
+type seekFF struct {
+	mu       sync.Mutex
+	frameFor func(src string, t float64) []byte
+	calls    []seekCall
+}
+
+type seekCall struct {
+	src  string
+	t    float64
+	args []string
+}
+
+func (f *seekFF) Output(name string, args ...string) ([]byte, error) {
+	if name != "ffmpeg" {
+		return []byte{}, nil
+	}
+	var call seekCall
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "-ss":
+			call.t, _ = strconv.ParseFloat(args[i+1], 64)
+		case "-i":
+			call.src = args[i+1]
+		}
+	}
+	call.args = args
+	f.mu.Lock()
+	f.calls = append(f.calls, call)
+	f.mu.Unlock()
+	if f.frameFor != nil {
+		return f.frameFor(call.src, call.t), nil
+	}
+	return []byte{}, nil
+}
+
+func (f *seekFF) Stream(name string, args ...string) ([]byte, error) {
+	return nil, nil
+}
+
+func TestExtractAtSeeksEachFrame(t *testing.T) {
+	times := []float64{10.5, 30.25, 50}
+	ff := &seekFF{frameFor: func(src string, t float64) []byte {
+		return patternFrame(int(t * 2))
+	}}
+	hashes, err := ExtractAt(ff, "ffmpeg", "/x/a.mkv", times)
+	if err != nil {
+		t.Fatalf("ExtractAt: %v", err)
+	}
+	if len(hashes) != len(times) {
+		t.Fatalf("got %d signatures, want %d", len(hashes), len(times))
+	}
+	for i, sec := range times {
+		want := FrameHash(patternFrame(int(sec * 2)))
+		if hashes[i] != want {
+			t.Errorf("signature %d does not match the frame at %gs", i, sec)
+		}
+	}
+	if len(ff.calls) != len(times) {
+		t.Fatalf("got %d ffmpeg calls, want one per timestamp", len(ff.calls))
+	}
+	for i, sec := range times {
+		call := ff.calls[i]
+		if call.src != "/x/a.mkv" || math.Abs(call.t-sec) > 1e-9 {
+			t.Errorf("call %d: src=%q t=%v, want /x/a.mkv at %v", i, call.src, call.t, sec)
+		}
+	}
+
+	// the seek must come before the input (fast input seek), a single
+	// frame must be requested and the grayscale downscale applied
+	args := ff.calls[0].args
+	ssIdx, iIdx := -1, -1
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "-ss":
+			ssIdx = i
+			if args[i+1] != "10.500" {
+				t.Errorf("-ss value = %q, want 10.500", args[i+1])
+			}
+		case "-i":
+			iIdx = i
+		}
+	}
+	if ssIdx < 0 || iIdx < 0 || ssIdx > iIdx {
+		t.Errorf("-ss must precede -i for the fast seek, got %v", args)
+	}
+	for _, pair := range [][2]string{
+		{"-frames:v", "1"},
+		{"-vf", "scale=32:32,format=gray"},
+		{"-f", "rawvideo"},
+	} {
+		found := false
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == pair[0] && args[i+1] == pair[1] {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("args missing %q %q: %v", pair[0], pair[1], args)
+		}
+	}
+	if !strings.HasSuffix(args[len(args)-1], "pipe:1") {
+		t.Errorf("frames must be read from stdout, got %v", args)
+	}
+}
+
+func TestExtractAtNoFrameAtTime(t *testing.T) {
+	ff := &seekFF{frameFor: func(string, float64) []byte { return nil }}
+	_, err := ExtractAt(ff, "ffmpeg", "/x/a.mkv", []float64{99999})
+	if err == nil || !strings.Contains(err.Error(), "no frame at") {
+		t.Fatalf("a timestamp past the last frame must error, got %v", err)
+	}
+}
+
+func TestExtractAtEmptyTimes(t *testing.T) {
+	ff := &seekFF{}
+	hashes, err := ExtractAt(ff, "ffmpeg", "/x/a.mkv", nil)
+	if err != nil || len(hashes) != 0 {
+		t.Fatalf("ExtractAt(nil times) = %v, %d hashes", err, len(hashes))
+	}
+	if len(ff.calls) != 0 {
+		t.Errorf("no timestamp must mean no ffmpeg calls, got %d", len(ff.calls))
+	}
+}
+
+type failingSeekFF struct{ seekFF }
+
+func (f *failingSeekFF) Output(name string, args ...string) ([]byte, error) {
+	return nil, errors.New("boom")
+}
+
+func TestExtractAtError(t *testing.T) {
+	if _, err := ExtractAt(&failingSeekFF{}, "ffmpeg", "/x/a.mkv", []float64{1}); err == nil {
+		t.Fatal("expected an error from a failing ffmpeg run")
 	}
 }

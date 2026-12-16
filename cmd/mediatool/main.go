@@ -28,7 +28,7 @@ Commands:
   clean     remove audio/subtitle tracks of non-whitelisted languages
   ac3       append AC3 compatibility tracks for DTS/TrueHD/FLAC audio
   dup       report duplicate audio tracks (read-only)
-  dedup     report content duplicates across files (read-only)
+  dedup     report content duplicates, or rename lower-quality copies to .old with -apply
   enhance   AI-upscale with Real-ESRGAN and re-encode to HEVC 1080p
   align     append a dubbed audio track by scene matching (pair or directory batch)
   version   print the version

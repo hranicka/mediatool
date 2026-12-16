@@ -21,11 +21,13 @@ const (
 )
 
 // cacheHeader describes one cached signature list. The source file's size
-// and mtime invalidate the entry when the media changes; Interval and
-// Version invalidate it when the sampling or hash algorithm changes.
+// and mtime invalidate the entry when the media changes; Interval (or, for
+// keyed entries, Key) and Version invalidate it when the sampling or hash
+// algorithm changes.
 type cacheHeader struct {
 	Version   int     `json:"version"`
 	Interval  float64 `json:"interval"`
+	Key       string  `json:"key,omitempty"`
 	Path      string  `json:"path"`
 	Size      int64   `json:"size"`
 	ModTimeNS int64   `json:"mtime_ns"`
@@ -37,8 +39,8 @@ type cacheHeader struct {
 // decodes can be reused by a later real run. A zero Cache (no Dir) is
 // disabled and every operation is a no-op.
 //
-// Files are named <sha256(abs path)>.cache and hold a small JSON header
-// plus the raw 1024-bit hashes; no frames are written.
+// Files are named <sha256(abs path @ key)>.cache and hold a small JSON
+// header plus the raw 1024-bit hashes; no frames are written.
 type Cache struct {
 	Dir string
 }
@@ -58,21 +60,39 @@ func DefaultCacheDir() string {
 // Enabled reports whether the cache has a directory.
 func (c Cache) Enabled() bool { return c.Dir != "" }
 
-// pathFor returns the cache file of a media path and sampling interval.
-// The interval is part of the key so a dry run at one resolution does not
-// evict the entry used by the other.
-func (c Cache) pathFor(path string, interval float64) string {
+// pathForKey returns the cache file for an arbitrary key; the key and
+// absolute media path are hashed together so different sampling modes never
+// evict each other.
+func (c Cache) pathForKey(path, key string) string {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		abs = filepath.Clean(path)
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s@%g", abs, interval)))
+	sum := sha256.Sum256([]byte(abs + "@" + key))
 	return filepath.Join(c.Dir, hex.EncodeToString(sum[:])+".cache")
+}
+
+// pathFor returns the cache file of a media path and sampling interval.
+// The interval is part of the key so a dry run at one resolution does not
+// evict the entry used by the other.
+func (c Cache) pathFor(path string, interval float64) string {
+	return c.pathForKey(path, fmt.Sprintf("%g", interval))
 }
 
 // Load returns the cached signatures of path when the entry matches the
 // file's size, mtime and interval and passes the integrity checks.
 func (c Cache) Load(path string, interval float64) ([][HashLen]byte, bool) {
+	return c.load(path, c.pathFor(path, interval), "", interval, false)
+}
+
+// LoadKey returns the cached signatures stored under an explicit sampling
+// key (dedup's frame sampling). The key fully identifies the sampling mode,
+// so no interval is involved; size and mtime still invalidate the entry.
+func (c Cache) LoadKey(path, key string) ([][HashLen]byte, bool) {
+	return c.load(path, c.pathForKey(path, key), key, 0, true)
+}
+
+func (c Cache) load(path, cachePath, key string, interval float64, keyed bool) ([][HashLen]byte, bool) {
 	if !c.Enabled() {
 		return nil, false
 	}
@@ -80,7 +100,7 @@ func (c Cache) Load(path string, interval float64) ([][HashLen]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
-	f, err := os.Open(c.pathFor(path, interval))
+	f, err := os.Open(cachePath)
 	if err != nil {
 		return nil, false
 	}
@@ -110,11 +130,11 @@ func (c Cache) Load(path string, interval float64) ([][HashLen]byte, bool) {
 	if err != nil {
 		abs = filepath.Clean(path)
 	}
-	if hdr.Version != cacheVersion || hdr.Interval != interval ||
-		hdr.HashLen != HashLen ||
+	if hdr.Version != cacheVersion || hdr.HashLen != HashLen ||
 		filepath.Clean(hdr.Path) != filepath.Clean(abs) ||
 		hdr.Size != info.Size() || hdr.ModTimeNS != info.ModTime().UnixNano() ||
-		hdr.Frames < 0 || hdr.Frames > 10_000_000 {
+		hdr.Frames < 0 || hdr.Frames > 10_000_000 ||
+		(keyed && hdr.Key != key) || (!keyed && (hdr.Key != "" || hdr.Interval != interval)) {
 		return nil, false
 	}
 	expected := int64(len(cacheMagic)+4+len(headerBytes)) + int64(hdr.Frames)*HashLen
@@ -133,6 +153,15 @@ func (c Cache) Load(path string, interval float64) ([][HashLen]byte, bool) {
 // Store writes the signatures atomically (temp file + rename), so a
 // concurrent reader sees either the old complete entry or the new one.
 func (c Cache) Store(path string, interval float64, hashes [][HashLen]byte) error {
+	return c.store(path, c.pathFor(path, interval), interval, "", false, hashes)
+}
+
+// StoreKey writes signatures under an explicit sampling key (see LoadKey).
+func (c Cache) StoreKey(path, key string, hashes [][HashLen]byte) error {
+	return c.store(path, c.pathForKey(path, key), 0, key, true, hashes)
+}
+
+func (c Cache) store(path, target string, interval float64, key string, keyed bool, hashes [][HashLen]byte) error {
 	if !c.Enabled() {
 		return nil
 	}
@@ -153,6 +182,9 @@ func (c Cache) Store(path string, interval float64, hashes [][HashLen]byte) erro
 		Frames:    len(hashes),
 		HashLen:   HashLen,
 	}
+	if keyed {
+		hdr.Key = key
+	}
 	headerBytes, err := json.Marshal(hdr)
 	if err != nil {
 		return err
@@ -163,7 +195,6 @@ func (c Cache) Store(path string, interval float64, hashes [][HashLen]byte) erro
 	if err := os.MkdirAll(c.Dir, 0o755); err != nil {
 		return err
 	}
-	target := c.pathFor(path, interval)
 	tmp, err := os.CreateTemp(c.Dir, filepath.Base(target)+".tmp*")
 	if err != nil {
 		return err

@@ -24,7 +24,7 @@ make build      # dist/mediatool
 | `clean` | remove audio/subtitle tracks of non-whitelisted languages (default: cs + en) |
 | `ac3` | append AC3 640k compatibility tracks for DTS/TrueHD/FLAC audio |
 | `dup` | report duplicate audio tracks (read-only) |
-| `dedup` | report content duplicates across files (read-only) |
+| `dedup` | report content duplicates, or rename lower-quality copies to `.old` with `-apply` |
 | `align` | append a dubbed audio track timed by frame matching (single pair or directory batch) |
 | `enhance` | AI-upscale with Real-ESRGAN and re-encode to HEVC 1080p |
 | `version` | print the version |
@@ -152,31 +152,78 @@ language tag within one file. Useful before `clean`.
 ### dedup
 
 ```
-mediatool dedup [-interval 2] [-min-match 0.8] [-max-dist 0.15] [-tolerance 5] [-i list] <dir>
+mediatool dedup [-frames 10] [-min-match 0.8] [-max-dist 0.15]
+                [-verify-frames 30] [-verify-match 0.8] [-tolerance 5]
+                [-jobs N] [-cache-dir dir] [-no-cache] [-apply] [-force] [-i list] <dir>
 ```
 
-Read-only report of media files that carry the **same content** across the
-library — different encodes, sizes, extensions or names of one movie or
-episode, `.old` backups excluded. Instead of hashing files, it samples a
-frame every `-interval` seconds (downscaled grayscale), perceptually hashes
-each one (median-threshold, robust against encoder noise, brightness
-shifts and resolution changes) and matches the sequences with a windowed
-walk, so shifted starts, cut scenes and framerate variants are tolerated.
+Finds media files that carry the **same content** across the library —
+different encodes, sizes, extensions or names of one movie or episode,
+`.old` backups excluded. The comparison runs in two cheap stages:
 
-Only files whose durations are within `-tolerance` percent (10 s floor)
-are compared, so most of the library never pays for frame extraction; a
-pair matches when at least `-min-match` of the frames match reliably
-(hamming distance ≤ `-max-dist` of the hash bits). Shifted starts are
-followed within the walk window (±100 s at the default interval). Files
-without a container duration pair with everything (the run notes them).
-Output groups the
-matches, marks the suggested keeper (highest resolution, then the larger
-file) and totals the reclaimable space — deletion stays manual. Groups
-whose members' frames are highly self-similar (synthetic patterns, long
-static scenes) carry a caution note: matches may be spurious there.
+1. **Screen** — only files whose durations are within `-tolerance` percent
+   (10 s floor) pair up, each is sampled at `-frames` evenly spread
+   timestamps (downscaled grayscale, median-threshold perceptual hashes,
+   robust against encoder noise, brightness shifts and resolution changes)
+   and the samples are compared position by position. A pair survives the
+   screen when at least `-min-match` of the positions match reliably
+   (hamming distance ≤ `-max-dist` of the hash bits).
+2. **Dense verification** — every screened pair is re-sampled at
+   `-verify-frames` (default 30, three times the screen grid) and kept only
+   when at least `-verify-match` of the dense positions match **and** both
+   members' content is detailed enough for positional hashes to be
+   trustworthy. Lookalikes — different episodes of one show, same-genre
+   productions — share sets and cast but drift apart under the denser grid,
+   and low-detail content (dim VR rips, synthetic patterns, long static
+   shots) hashes sparse enough that unrelated files collide near the
+   threshold; pairs with a member whose background distance falls below the
+   self-similarity gate are rejected there and never reach the report (the
+   run notes them, `-force` includes them anyway). Groups are the connected
+   components of the verified pairs.
 
-Frame extraction decodes the whole file, so expect the hashing phase to
-run a while for large libraries; everything else is cheap.
+Each sampled frame costs one fast input seek — ffmpeg decodes only from
+the nearest keyframe up to the timestamp, never the whole file — so
+screening a whole library goes through in minutes and the dense grid is
+only paid for files that actually carry a candidate. `-jobs` (default
+`min(8, NumCPU)`) parallelizes extraction and matching, and the sampled
+signatures are cached under `-cache-dir` (default: the tool's cache
+directory), keyed by file and frame count: an interrupted run resumes where
+it stopped and a repeat run (report, then `-apply`) skips ffmpeg entirely.
+`-no-cache` opts out.
+
+The fast path matches re-encodes of one edit: copies with shifted starts,
+different cuts or framerate variants can drift off the sample positions
+and be missed — the denser verify grid tightens that tolerance further,
+part of the price of the strictness. Files without a container duration
+have no timeline to spread the samples over and stay out of the comparison
+(the run notes them).
+
+By default the run is a read-only report: it groups the matches, marks the
+suggested keeper and totals the reclaimable space — deletion stays manual.
+Each group header carries the **verified** match fraction of its weakest
+pair — the share of dense sample positions the two signature lists agree
+on; a group that only just clears `-verify-match` still merits a manual
+look before deleting. The keeper is the copy with the best technical
+profile: pixel count, then HDR rank (Dolby Vision > HDR10+ > HDR10 >
+HLG/bt2020 > SDR), bit depth, bitrate (the higher of container and video
+bitrate), max audio channels, subtitle count, and finally the larger file
+size and path as tie-breaks. Under `-force`, groups whose members' frames
+are highly self-similar carry a caution note: matches may be spurious
+there.
+
+With `-apply`, every lower-quality copy of each group (everything after
+the keeper) is renamed to `<file>.old` and each rename is printed under
+its group; the keeper stays untouched. Renames atomically refuse an
+existing `<file>.old` target (no check-then-rename race) and reject paths
+that escape the target directory; on any error within a group the renames
+already done for that group are rolled back in reverse order without
+overwriting anything recreated in the meantime (all originals remain), the
+group is counted as failed and later groups continue. The footer reports how
+many copies were renamed and that the space is reclaimable only once the
+`.old` backups are deleted (they are not removed automatically). Groups
+are connected components of pairwise matches, so a member renamed by
+`-apply` may have matched another duplicate rather than the keeper
+directly.
 
 ### align
 

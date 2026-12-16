@@ -1,11 +1,12 @@
 // Package vhash computes perceptual frame signatures for video files: a
-// frame is sampled every interval seconds (one ffmpeg rawvideo pass,
-// downscaled grayscale), smoothed with a 3x3 box kernel and thresholded
-// against its own median. The signatures are robust against encoder
-// noise, brightness shifts and resolution changes, so re-encodes of the
-// same scene hash nearly identically while different scenes stay far
-// apart. Shared by dedup (content-duplicate search) and align (dub
-// timing) — both port pieces of the align_audio.py scheme.
+// frame is sampled (downscaled grayscale), smoothed with a 3x3 box kernel
+// and thresholded against its own median. The signatures are robust
+// against encoder noise, brightness shifts and resolution changes, so
+// re-encodes of the same scene hash nearly identically while different
+// scenes stay far apart. Two sampling strategies are offered: Extract
+// decodes the whole file at a fixed interval (align's dense timeline),
+// while ExtractAt fast-seeks to individual timestamps (dedup's cheap
+// whole-file overview) — both port pieces of the align_audio.py scheme.
 package vhash
 
 import (
@@ -14,6 +15,7 @@ import (
 	"math/bits"
 	"math/rand"
 	"sort"
+	"strconv"
 
 	"github.com/hranicka/mediatool/internal/run"
 )
@@ -91,10 +93,10 @@ func median(v []float64) float64 {
 	return (s[n/2-1] + s[n/2]) / 2
 }
 
-// Extract runs one ffmpeg pass over path, sampling frames at every
-// interval seconds down to Side x Side grayscale, and hashes each frame.
-// Files with no sampled frames (no video, or shorter than the interval)
-// return an empty signature list.
+// Extract runs one ffmpeg pass over the whole of path, sampling frames at
+// every interval seconds down to Side x Side grayscale, and hashes each
+// frame. Files with no sampled frames (no video, or shorter than the
+// interval) return an empty signature list.
 func Extract(r run.Runner, ffmpegBin, path string, interval float64) ([][HashLen]byte, error) {
 	vf := fmt.Sprintf("fps=1/%g,scale=%d:%d,format=gray", interval, Side, Side)
 	args := []string{"-v", "error", "-nostdin", "-i", path,
@@ -116,6 +118,44 @@ func Extract(r run.Runner, ffmpegBin, path string, interval float64) ([][HashLen
 		hashes = append(hashes, FrameHash(raw[i*FrameLen:(i+1)*FrameLen]))
 	}
 	return hashes, nil
+}
+
+// ExtractAt hashes one frame at each of the given timestamps of path: one
+// ffmpeg pass per timestamp with the seek before the input (-ss), so each
+// frame costs only a seek-and-decode up to the target instead of a full
+// decode — the cheap way to sample a whole file. Times may sit anywhere in
+// [0, duration]; a timestamp past the last frame is an error, so callers
+// keep the whole signature list only when every frame was sampled.
+func ExtractAt(r run.Runner, ffmpegBin, path string, times []float64) ([][HashLen]byte, error) {
+	hashes := make([][HashLen]byte, 0, len(times))
+	for _, t := range times {
+		h, err := extractFrameAt(r, ffmpegBin, path, t)
+		if err != nil {
+			return nil, err
+		}
+		hashes = append(hashes, h)
+	}
+	return hashes, nil
+}
+
+// extractFrameAt grabs the first frame at or after t (accurate input seek)
+// and hashes its Side x Side grayscale downscale.
+func extractFrameAt(r run.Runner, ffmpegBin, path string, t float64) ([HashLen]byte, error) {
+	var zero [HashLen]byte
+	args := []string{"-v", "error", "-nostdin",
+		"-ss", strconv.FormatFloat(t, 'f', 3, 64),
+		"-i", path,
+		"-frames:v", "1", "-an", "-sn", "-dn",
+		"-vf", fmt.Sprintf("scale=%d:%d,format=gray", Side, Side),
+		"-f", "rawvideo", "pipe:1"}
+	raw, err := r.Output(ffmpegBin, args...)
+	if err != nil {
+		return zero, fmt.Errorf("cannot extract frame at %gs: %w", t, err)
+	}
+	if len(raw) < FrameLen {
+		return zero, fmt.Errorf("no frame at %gs", t)
+	}
+	return FrameHash(raw[:FrameLen]), nil
 }
 
 // frameHasher turns a raw frame byte stream (arbitrary Write boundaries)

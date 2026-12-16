@@ -184,3 +184,79 @@ func TestDefaultCacheDirEnv(t *testing.T) {
 		t.Errorf("DefaultCacheDir = %q, want /custom/cache", got)
 	}
 }
+
+func TestCacheKeyedRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "movie.mkv")
+	if err := os.WriteFile(media, []byte("media"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := Cache{Dir: filepath.Join(dir, "cache")}
+	hashes := testHashes(10)
+	if err := c.StoreKey(media, "dedup:frames:v1:10", hashes); err != nil {
+		t.Fatalf("StoreKey: %v", err)
+	}
+	got, ok := c.LoadKey(media, "dedup:frames:v1:10")
+	if !ok {
+		t.Fatal("expected a keyed cache hit")
+	}
+	if !equalHashes(got, hashes) {
+		t.Error("cached hashes differ")
+	}
+}
+
+func TestCacheKeyedIsolation(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "movie.mkv")
+	if err := os.WriteFile(media, []byte("media"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := Cache{Dir: filepath.Join(dir, "cache")}
+	if err := c.StoreKey(media, "k1", testHashes(10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StoreKey(media, "k2", testHashes(20)); err != nil {
+		t.Fatal(err)
+	}
+	// both keys keep their own entry
+	got1, ok1 := c.LoadKey(media, "k1")
+	got2, ok2 := c.LoadKey(media, "k2")
+	if !ok1 || !ok2 {
+		t.Fatalf("both keys must hit: ok1=%v ok2=%v", ok1, ok2)
+	}
+	if len(got1) != 10 || len(got2) != 20 {
+		t.Errorf("entries must stay distinct: %d and %d hashes", len(got1), len(got2))
+	}
+	// an unknown key misses, and keyed entries are invisible to the
+	// interval API (and vice versa)
+	if _, ok := c.LoadKey(media, "k3"); ok {
+		t.Error("an unknown key must miss")
+	}
+	if _, ok := c.Load(media, 0.2); ok {
+		t.Error("a keyed entry must not answer an interval Load")
+	}
+	if err := c.Store(media, 0.2, testHashes(5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.LoadKey(media, "0.2"); ok {
+		t.Error("an interval entry must not answer a keyed LoadKey")
+	}
+}
+
+func TestCacheKeyedInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "movie.mkv")
+	if err := os.WriteFile(media, []byte("media"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := Cache{Dir: filepath.Join(dir, "cache")}
+	if err := c.StoreKey(media, "k", testHashes(10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(media, []byte("media-changed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.LoadKey(media, "k"); ok {
+		t.Error("a changed size must miss the keyed entry too")
+	}
+}

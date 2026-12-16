@@ -2,8 +2,6 @@ package dedup
 
 import (
 	"math"
-
-	"github.com/hranicka/mediatool/internal/vhash"
 )
 
 // durationCompatible reports whether two durations are close enough for a
@@ -12,48 +10,6 @@ import (
 func durationCompatible(d1, d2, tolPct float64) bool {
 	maxDiff := math.Max(10, math.Max(d1, d2)*tolPct/100)
 	return math.Abs(d1-d2) <= maxDiff
-}
-
-// matchFraction walks the shorter signature list (the driver) and matches
-// each driver frame against the best frame within a ±window neighborhood
-// of the previous match position, so shifted starts and progressive
-// framerate drift stay covered (the align_audio.py find_matches scheme).
-// Returns the fraction of driver frames with a reliable match (hamming
-// distance <= maxBits); bails out early when min-match is unreachable.
-// The bail keeps the >= min-match decision exact, but the returned value
-// itself can sit lower than a full walk would yield (the walk may recover
-// later frames) - only compare it against minMatch.
-func matchFraction(a, b [][vhash.HashLen]byte, window, maxBits int, minMatch float64) float64 {
-	if len(a) == 0 || len(b) == 0 {
-		return 0
-	}
-	if len(b) < len(a) {
-		a, b = b, a
-	}
-	need := int(math.Ceil(minMatch * float64(len(a))))
-	prev := 0
-	matched := 0
-	for j := range a {
-		if matched+(len(a)-j) < need {
-			break // even matching every remaining frame cannot reach the threshold
-		}
-		lo := prev - window
-		if lo < 0 {
-			lo = 0
-		}
-		hi := prev + window + 1
-		if hi > len(b) {
-			hi = len(b)
-		}
-		best, bestDist := vhash.WindowBest(a, b, j, lo, hi, prev+1)
-		if bestDist <= maxBits {
-			matched++
-		}
-		// the walk continues from the best position even when unreliable,
-		// keeping the monotonic track through outlier frames
-		prev = best
-	}
-	return float64(matched) / float64(len(a))
 }
 
 // findRoot resolves the root of x's set with path halving.

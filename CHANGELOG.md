@@ -2,6 +2,43 @@
 
 ## 2.2.0
 
+- **`dedup` reworked for speed: sparse frame sampling replaces the
+  whole-file decode** — duplicate detection now samples `-frames` (default
+  10) evenly spread frames per file with fast input seeks (ffmpeg decodes
+  only from the nearest keyframe to each timestamp) and compares them
+  position by position, so a whole library goes through in minutes instead
+  of hours; sampled signatures are cached (`-cache-dir`, `-no-cache`) so
+  repeated and interrupted runs skip ffmpeg, and `-jobs` (default
+  `min(8, NumCPU)`) parallelizes extraction and matching. **Breaking:**
+  `-interval` and the windowed frame walk are gone — copies with shifted
+  starts, different cuts or framerate variants can now be missed, the
+  trade for the fast path; files without a container duration are left out
+  of the comparison (they have no timeline to spread samples over). Each
+  group header now also prints the match fraction of its weakest pair, so
+  a borderline group that only just clears `-min-match` is visible instead
+  of looking like a certain duplicate.
+- **`dedup` quality ranking and `-apply`** — duplicate groups now rank
+  copies by technical profile instead of resolution and file size: pixel
+  count, HDR rank (Dolby Vision > HDR10+ > HDR10 > HLG/bt2020 > SDR), bit
+  depth, bitrate (max of container and video), max audio channels,
+  subtitle count, then size/path tie-breaks. `-apply` renames every
+  lower-quality copy to `<file>.old` (keeper stays); an existing `.old`
+  target (refused atomically, never overwritten) or rename error rolls the
+  group back and is reported failed while other groups continue. Default
+  remains a read-only report.
+- **`dedup` strict matching: dense verification + background gate** — the
+  sparse screen alone can pass lookalikes on low-detail content: a real
+  800-file library produced one group of unrelated files matching at
+  exactly the 80% screen threshold. Every screened pair is now re-sampled
+  at three times the density (`-verify-frames`, default 30) and kept only
+  when `-verify-match` (default 0.8) of the dense positions match, and
+  pairs whose members' frames are not detailed enough to trust positional
+  hashes (background median below the self-similarity gate — dim VR rips,
+  static content) are rejected before grouping: they never reach the
+  report and the run notes them. `-force` includes such pairs and no
+  longer requires `-apply`; group headers print the verified fraction. The
+  denser grid tightens the shift tolerance: copies whose samples drift
+  across scene boundaries no longer group.
 - **`align` timing reworked: one robust shared-speed map instead of a
   piecewise guess** — dubs and originals are the same edit up to one
   global speed difference (PAL speedup, NTSC transfers, either
