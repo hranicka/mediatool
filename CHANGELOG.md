@@ -14,9 +14,9 @@
   starts, different cuts or framerate variants can now be missed, the
   trade for the fast path; files without a container duration are left out
   of the comparison (they have no timeline to spread samples over). Each
-  group header now also prints the match fraction of its weakest pair, so
-  a borderline group that only just clears `-min-match` is visible instead
-  of looking like a certain duplicate.
+  group header now also prints the match fraction of its weakest
+  connecting pair, so a borderline group that only just clears
+  `-min-match` is visible instead of looking like a certain duplicate.
 - **`dedup` quality ranking and `-apply`** — duplicate groups now rank
   copies by technical profile instead of resolution and file size: pixel
   count, HDR rank (Dolby Vision > HDR10+ > HDR10 > HLG/bt2020 > SDR), bit
@@ -43,8 +43,16 @@
   (`.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.tif`, `.tiff`,
   case-insensitive; animated `.gif` stays out, a single-frame signature
   would misrepresent it): each picture contributes one whole-frame
-  perceptual hash and two pictures are duplicates when those hashes sit
-  within `-max-dist` — the same per-frame criterion as the video screen.
+  perceptual hash and two pictures are duplicates when those hashes agree
+  within a much tighter built-in threshold — 5% of the signature bits
+  (51 of 1024), which `-max-dist` can only tighten. Pictures carry one
+  signature and no verification grid, so the threshold is the only guard
+  against lookalikes: measured on a real library, re-encodes, resizes,
+  brightness and format changes of one picture land within 10 bits and
+  its true duplicate pairs at 0-21, while different pictures of one
+  style — same shoot, different pose — start at 65; crop and re-process
+  variants drifting past the threshold stay unmatched on purpose, a
+  missed duplicate being harmless while a wrongly grouped one is not.
   Pictures pair only with pictures (a video never groups with a poster
   resembling one of its shots), the denser verify grid has no meaning for
   a single frame so a screened picture pair is the final verdict, and the

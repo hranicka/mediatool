@@ -196,12 +196,21 @@ it stopped and a repeat run (report, then `-apply`) skips ffmpeg entirely.
 `.webp`, `.bmp`, `.tif`, `.tiff`, case-insensitive; animated `.gif` stays
 out — a single-frame signature would misrepresent it). Each picture
 contributes one whole-frame signature, and two pictures are duplicates
-when those hashes sit within `-max-dist` — the same per-frame criterion as
-the video screen. Pictures pair only with pictures: a video never groups
-with a poster resembling one of its shots, and the denser verify grid has
-no meaning for a single frame, so a screened picture pair is the final
-verdict. Picture signatures cache under their own key, and the keeper
-ranking falls back to pixel count and then file size (bitrate, audio and
+when those hashes agree within a much tighter built-in threshold — 5% of
+the signature bits (51 of 1024); `-max-dist` tightens it but never
+loosens it. Pictures carry one signature and no verification grid, so
+the threshold is the only guard against lookalikes: measured on a real
+library, re-encodes, resizes, brightness and format changes of one
+picture land within 10 bits and its true duplicate pairs at 0-21, while
+different pictures of one style — same shoot, different pose — start at
+65. Crop and re-process variants drifting past the threshold stay
+unmatched on purpose: the hash cannot tell them apart from lookalikes,
+and a missed duplicate is harmless while a wrongly grouped one is not.
+Pictures pair only with pictures: a video never groups with a poster
+resembling one of its shots, and the denser verify grid has no meaning
+for a single frame, so a screened picture pair is the final verdict.
+Picture signatures cache under their own key, and the keeper ranking
+falls back to pixel count and then file size (bitrate, audio and
 subtitles carry no signal for a picture).
 
 The fast path matches re-encodes of one edit: copies with shifted starts,
@@ -214,10 +223,15 @@ are compared as single frames.
 
 By default the run is a read-only report: it groups the matches, marks the
 suggested keeper and totals the reclaimable space — deletion stays manual.
-Each group header carries the **verified** match fraction of its weakest
-pair — the share of dense sample positions the two signature lists agree
-on; a group that only just clears `-verify-match` still merits a manual
-look before deleting. The keeper is the copy with the best technical
+Each group header carries the match fraction of its weakest **connecting**
+pair — the least two members a pair holding the group together agrees on;
+a group is the connected component of its matching pairs, so members far
+apart from each other were never claimed to be duplicates. For videos the
+fraction is the share of dense sample positions the two signature lists
+agree on, for pictures (no dense grid exists for a single frame) the share
+of signature bits the two whole-frame hashes agree on; a group that only
+just clears the thresholds still merits a manual look before deleting. The
+keeper is the copy with the best technical
 profile: pixel count, then HDR rank (Dolby Vision > HDR10+ > HDR10 >
 HLG/bt2020 > SDR), bit depth, bitrate (the higher of container and video
 bitrate), max audio channels, subtitle count, and finally the larger file

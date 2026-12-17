@@ -12,8 +12,9 @@
 // with shifted starts, different cuts or framerate variants may be missed
 // — that is the price of the fast path. Still pictures join the walk too:
 // each contributes one whole-frame signature, two pictures are duplicates
-// when those hashes agree within -max-dist, and a picture never pairs with
-// a video (the denser verify grid has no meaning for a single frame). By
+// when those hashes agree within the much tighter built-in picture
+// threshold (-max-dist can only tighten it), and a picture never pairs
+// with a video (the denser verify grid has no meaning for a single frame). By
 // default it is a read-only report; with -apply every lower-quality copy
 // in each group is renamed to <file>.old. .old backups never enter the
 // walk and deletion stays manual.
@@ -104,7 +105,7 @@ func Run(args []string) error {
 	var verbose bool
 	fs.IntVar(&cfg.Frames, "frames", defaultFrames, "sample this many frames evenly through each file (one fast seek per frame)")
 	fs.Float64Var(&cfg.MinMatch, "min-match", 0.8, "minimum fraction of reliably matched frames for two files to count as the same content")
-	fs.Float64Var(&cfg.MaxDist, "max-dist", 0.15, "maximum normalized frame-hash distance (0-1) for a reliable frame match")
+	fs.Float64Var(&cfg.MaxDist, "max-dist", 0.15, "maximum normalized frame-hash distance (0-1) for a reliable frame match (pictures pair under a tighter built-in threshold)")
 	fs.IntVar(&cfg.VerifyFrames, "verify-frames", defaultVerifyFrames, "denser re-sampling that verifies every screened pair (one fast seek per frame)")
 	fs.Float64Var(&cfg.VerifyMatch, "verify-match", defaultVerifyMatch, "minimum fraction of densely matched frames for a screened pair to count as the same content")
 	fs.Float64Var(&cfg.Tolerance, "tolerance", 5, "duration tolerance in percent for candidate pairs (10 s floor)")
@@ -196,6 +197,7 @@ func (t *tool) runAll() error {
 		ui.Pair("Sample frames", fmt.Sprintf("%d evenly spaced per file", t.cfg.Frames)),
 		ui.Pair("Min match", fmt.Sprintf("%.0f%% of frames", t.cfg.MinMatch*100)),
 		ui.Pair("Max distance", fmt.Sprintf("%.0f%% of hash bits", t.cfg.MaxDist*100)),
+		ui.Pair("Picture max dist", fmt.Sprintf("%.0f%% of hash bits", min(t.cfg.MaxDist, imageMaxDist)*100)),
 		ui.Pair("Verify", fmt.Sprintf("%d frames, %.0f%% match", t.cfg.VerifyFrames, t.cfg.VerifyMatch*100)),
 		ui.Pair("Duration tolerance", fmt.Sprintf("%g%% (10 s floor)", t.cfg.Tolerance)),
 		ui.Pair("Workers", strconv.Itoa(t.jobs())),
@@ -236,7 +238,7 @@ func (t *tool) runAll() error {
 		res := t.apply(items, groups)
 		t.applied = &res
 	}
-	t.report(items, groups, time.Since(start))
+	t.report(items, groups, verified, time.Since(start))
 	slog.Debug("done", "items", len(items), "candidates", len(candidates), "groups", len(groups))
 	return nil
 }
@@ -370,6 +372,21 @@ const defaultVerifyFrames = 30
 // screen threshold; the strictness against lookalikes comes from the
 // background gate and the three-times-denser evidence.
 const defaultVerifyMatch = 0.8
+
+// imageMaxDist is the picture-pair threshold as a fraction of the hash
+// bits: two pictures are duplicates when their single whole-frame
+// signatures differ by at most this share, and -max-dist can only
+// tighten it. Pictures carry one signature and no verification grid, so
+// this is the only guard against lookalikes. Calibration on a real
+// library (595 pictures, 176k pairs): re-encodes, resizes, brightness
+// and format changes of one picture land within 10 bits of 1024 and its
+// true duplicate pairs at 0-21 bits; different pictures of one style —
+// same shoot, different pose — start at 65 bits. 0.05 (51 bits) clears
+// the duplicate band 2.5-fold and the lookalikes by 14 bits; crop and
+// re-process variants drifting past it (63-87 bits in the measured
+// library, overlapping the lookalike band) stay unmatched on purpose — a
+// missed duplicate is harmless, a wrongly grouped one is not.
+const imageMaxDist = 0.05
 
 // defaultJobs caps the default worker pool: a single ffmpeg already
 // multi-threads its decoder, so a few concurrent files fill the cores
@@ -671,7 +688,8 @@ func (t *tool) verifyPairs(items []item, pairs [][2]int) [][2]int {
 // grid, parallelizing across the outer (driver) rows while preserving
 // deterministic pair order; verifyPairs decides the survivors. A picture
 // pair's "grid" is its single whole frame: the screen passes it exactly
-// when the two hashes sit within -max-dist of each other.
+// when the two hashes sit within the picture budget of each other
+// (imageMaxDist, capped by -max-dist).
 func (t *tool) matchPairs(items []item) [][2]int {
 	maxBits := int(t.cfg.MaxDist * vhash.HashLen * 8)
 	workers := min(t.jobs(), len(items))
@@ -710,6 +728,14 @@ func (t *tool) matchRow(items []item, i, maxBits int) [][2]int {
 	if len(items[i].hashes) == 0 {
 		return nil
 	}
+	// pictures carry one signature and no verification grid: they pair
+	// under the much tighter built-in budget, which -max-dist can only
+	// tighten
+	bits := maxBits
+	if items[i].isImage {
+		share := imageMaxDist * float64(vhash.HashLen*8)
+		bits = min(maxBits, int(share))
+	}
 	var matched [][2]int
 	for j := i + 1; j < len(items); j++ {
 		if len(items[j].hashes) == 0 {
@@ -724,7 +750,7 @@ func (t *tool) matchRow(items []item, i, maxBits int) [][2]int {
 			// tolerance means nothing for pictures
 			continue
 		}
-		frac := positionalFraction(items[i].hashes, items[j].hashes, maxBits)
+		frac := positionalFraction(items[i].hashes, items[j].hashes, bits)
 		slog.Debug("pair match", "a", items[i].path, "b", items[j].path, "fraction", frac)
 		if frac >= t.cfg.MinMatch {
 			matched = append(matched, [2]int{i, j})
@@ -755,7 +781,7 @@ func positionalFraction(a, b [][vhash.HashLen]byte, maxBits int) float64 {
 // report prints the duplicate groups (already ordered by sortGroups), the
 // suggested keeper first, any applied renames or group failures, plus the
 // savings/apply footer and the summary.
-func (t *tool) report(items []item, groups [][]int, elapsed time.Duration) {
+func (t *tool) report(items []item, groups [][]int, pairs [][2]int, elapsed time.Duration) {
 	maxBits := 0
 	if t.cfg != nil {
 		maxBits = int(t.cfg.MaxDist * vhash.HashLen * 8)
@@ -770,7 +796,7 @@ func (t *tool) report(items []item, groups [][]int, elapsed time.Duration) {
 		totalSaving += saving
 		matchNote := ""
 		if t.cfg != nil {
-			if frac := groupMatchFraction(items, members, maxBits); frac >= 0 {
+			if frac := groupMatchFraction(items, members, pairs, maxBits); frac >= 0 {
 				matchNote = fmt.Sprintf(" - match %.0f%%", frac*100)
 			}
 		}
@@ -1015,31 +1041,45 @@ func groupBackground(items []item, members []int) int {
 	return bg
 }
 
-// groupMatchFraction returns the smallest pairwise match fraction among a
-// group's members - the weakest link keeping it connected - or -1 when any
-// member carries no signatures. The report shows it so borderline groups
-// whose match only just clears -min-match stand out.
-func groupMatchFraction(items []item, members []int, maxBits int) float64 {
-	frac := 1.0
-	pairs := 0
-	for a := 0; a < len(members); a++ {
-		if len(items[members[a]].hashes) == 0 {
+// groupMatchFraction returns the match fraction of the group's weakest
+// connecting pair — the least two members a pair holding the group
+// together agrees on — or -1 when any member carries no signatures or no
+// pair connects the group. The report shows it so borderline groups whose
+// weakest link only just clears the thresholds stand out. Taking the
+// weakest connecting pair rather than the weakest pair of any two members
+// keeps a chained group's number honest: members far apart from each other
+// were never claimed to be duplicates, the chain through the matching
+// pairs is.
+func groupMatchFraction(items []item, members []int, pairs [][2]int, maxBits int) float64 {
+	inGroup := make(map[int]bool, len(members))
+	for _, m := range members {
+		if len(items[m].hashes) == 0 {
 			return -1
 		}
-		for b := a + 1; b < len(members); b++ {
-			if len(items[members[b]].hashes) == 0 {
-				return -1
-			}
-			if f := positionalFraction(items[members[a]].hashes, items[members[b]].hashes, maxBits); f < frac {
-				frac = f
-			}
-			pairs++
+		inGroup[m] = true
+	}
+	frac := -1.0
+	for _, p := range pairs {
+		if !inGroup[p[0]] || !inGroup[p[1]] {
+			continue
+		}
+		if f := pairMatchFraction(items, p[0], p[1], maxBits); frac < 0 || f < frac {
+			frac = f
 		}
 	}
-	if pairs == 0 {
-		return -1
-	}
 	return frac
+}
+
+// pairMatchFraction returns how much two members' signatures agree: for a
+// picture pair the share of the whole-frame hash's bits that is identical
+// (one signature carries no timeline, so bit agreement is its match
+// fraction), for a video pair the positional fraction of the sampled
+// signatures.
+func pairMatchFraction(items []item, a, b, maxBits int) float64 {
+	if items[a].isImage {
+		return 1 - float64(vhash.Hamming(items[a].hashes[0], items[b].hashes[0]))/float64(vhash.HashLen*8)
+	}
+	return positionalFraction(items[a].hashes, items[b].hashes, maxBits)
 }
 
 // qualityScore packs the ranking profile into one comparable signed 64-bit

@@ -528,6 +528,53 @@ func TestDedupImageCacheReuse(t *testing.T) {
 	}
 }
 
+// TestDedupPictureLookalikesStayOut is the end-to-end regression for the
+// lookalike group: two different pictures 91 bits apart — within the old
+// -max-dist budget, far beyond the picture threshold — must not group with
+// their near-identical neighbour, while the true duplicate does. The
+// crafted signatures go through the frame cache, so the pipeline decides
+// them without ffmpeg.
+func TestDedupPictureLookalikesStayOut(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.jpg")
+	lookalike := filepath.Join(dir, "lookalike.jpg")
+	dup := filepath.Join(dir, "copy.jpg")
+	writeFile(t, a, 2_000)
+	writeFile(t, lookalike, 1_000)
+	writeFile(t, dup, 1_500)
+
+	ha, h91 := hashesKDiffer(91)
+	cacheDir := t.TempDir()
+	cache := vhash.Cache{Dir: cacheDir}
+	for path, h := range map[string][vhash.HashLen]byte{a: ha, lookalike: h91, dup: ha} {
+		if err := cache.StoreKey(path, imageCacheKey(), [][vhash.HashLen]byte{h}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ff := &fakeFF{probeFor: func(string) (string, bool) {
+		return imageJSON("mjpeg", 1920, 1080), true
+	}}
+	out := &bytes.Buffer{}
+	tl := newDedupTool(dir, ff, out, Config{CacheDir: cacheDir})
+	if err := tl.runAll(); err != nil {
+		t.Fatalf("runAll: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "Duplicate content group #1: 2 files") {
+		t.Errorf("the true duplicate must group with its original: %s", got)
+	}
+	if strings.Contains(got, lookalike) {
+		t.Errorf("the 91-bit lookalike must not group: %s", got)
+	}
+	if !strings.Contains(got, "- match 100%") {
+		t.Errorf("identical hashes must report match 100%%: %s", got)
+	}
+	if ff.seekCount() != 0 {
+		t.Errorf("cached signatures must skip ffmpeg entirely: %v", ff.seekSources())
+	}
+}
+
 // TestMatchRowNeverPairsAcrossKinds pins the kind rule at its source: a
 // video and a picture with identical hashes must not pair, even though the
 // positional comparison alone would pass them.
@@ -547,6 +594,56 @@ func TestMatchRowNeverPairsAcrossKinds(t *testing.T) {
 	items[1].isImage = false
 	if got := tl.matchRow(items, 0, maxBits); len(got) != 1 {
 		t.Errorf("the same-kind identical pair must pair: %v", got)
+	}
+}
+
+// hashesKDiffer returns two signatures exactly k bits apart: b carries the
+// low k bits set against the all-zero a.
+func hashesKDiffer(k int) ([vhash.HashLen]byte, [vhash.HashLen]byte) {
+	a := constantHash(0x00)
+	b := a
+	rem := k
+	for i := range b {
+		n := min(rem, 8)
+		b[i] |= byte((1 << uint(n)) - 1)
+		rem -= n
+		if rem == 0 {
+			break
+		}
+	}
+	return a, b
+}
+
+// TestMatchRowPictureThreshold pins the picture budget: picture pairs need
+// the much tighter built-in threshold (-max-dist can only tighten it),
+// while video pairs keep the full -max-dist budget.
+func TestMatchRowPictureThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		isImage bool
+		bits    int
+		maxDist float64
+		want    bool
+	}{
+		{"picture at the budget pairs", true, 51, 0.15, true},
+		{"picture one bit over the budget does not pair", true, 52, 0.15, false},
+		{"picture lookalike distance does not pair", true, 91, 0.15, false},
+		{"tighter -max-dist tightens pictures", true, 40, 0.03, false},
+		{"video lookalike distance still pairs", false, 91, 0.15, true},
+		{"video at the budget pairs", false, 153, 0.15, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ha, hb := hashesKDiffer(tc.bits)
+			items := []item{
+				{path: "/x/a", isImage: tc.isImage, hashes: [][vhash.HashLen]byte{ha}},
+				{path: "/x/b", isImage: tc.isImage, hashes: [][vhash.HashLen]byte{hb}},
+			}
+			tl := &tool{cfg: &Config{MinMatch: 0.8, MaxDist: tc.maxDist, Tolerance: 5}}
+			maxBits := int(tc.maxDist * float64(vhash.HashLen) * 8)
+			if got := len(tl.matchRow(items, 0, maxBits)); (got == 1) != tc.want {
+				t.Errorf("matchRow paired = %v, want %v", got == 1, tc.want)
+			}
+		})
 	}
 }
 
@@ -773,7 +870,7 @@ func TestReportSelfSimilarNote(t *testing.T) {
 
 	out := &bytes.Buffer{}
 	tl := &tool{rep: ui.New(out, ui.Profile{})}
-	tl.report(items, [][]int{{0, 1}}, 0)
+	tl.report(items, [][]int{{0, 1}}, [][2]int{{0, 1}}, 0)
 	if !strings.Contains(out.String(), "highly self-similar (background median 60") {
 		t.Errorf("self-similar group must carry a caution note: %s", out.String())
 	}
@@ -781,7 +878,7 @@ func TestReportSelfSimilarNote(t *testing.T) {
 	// content-rich members: no note
 	items[0].bg = 500
 	out.Reset()
-	tl.report(items, [][]int{{0, 1}}, 0)
+	tl.report(items, [][]int{{0, 1}}, [][2]int{{0, 1}}, 0)
 	if strings.Contains(out.String(), "self-similar") {
 		t.Errorf("rich-content group must not warn: %s", out.String())
 	}
@@ -798,9 +895,9 @@ func constantHash(b byte) [vhash.HashLen]byte {
 }
 
 // TestReportWeakestMatchFraction pins the group header's match fraction:
-// the share of sample positions the weakest pair in the group agrees on,
-// so borderline groups (a match that only just clears -min-match) stand
-// out instead of looking like certain duplicates.
+// the share of sample positions the weakest connecting pair in the group
+// agrees on, so borderline groups (a match that only just clears
+// -min-match) stand out instead of looking like certain duplicates.
 func TestReportWeakestMatchFraction(t *testing.T) {
 	a := make([][vhash.HashLen]byte, 10)
 	b := make([][vhash.HashLen]byte, 10)
@@ -823,15 +920,15 @@ func TestReportWeakestMatchFraction(t *testing.T) {
 	tl := &tool{rep: ui.New(out, ui.Profile{}), cfg: &Config{MaxDist: 0.15}}
 
 	// identical pair: 100%
-	tl.report(items, [][]int{{0, 1}}, 0)
+	tl.report(items, [][]int{{0, 1}}, [][2]int{{0, 1}}, 0)
 	if !strings.Contains(out.String(), "- match 100%") {
 		t.Errorf("identical pair must report match 100%%: %s", out.String())
 	}
 
-	// three-member group: the weakest pair (a/c, b/c at 80%) decides the
-	// header, not the identical a/b pair
+	// three-member group chained through b: the weakest connecting pair
+	// (b/c at 80%) decides the header, not the identical a/b pair
 	out.Reset()
-	tl.report(items, [][]int{{0, 1, 2}}, 0)
+	tl.report(items, [][]int{{0, 1, 2}}, [][2]int{{0, 1}, {1, 2}}, 0)
 	if !strings.Contains(out.String(), "- match 80%") {
 		t.Errorf("weakest pair must decide the fraction: %s", out.String())
 	}
@@ -839,9 +936,26 @@ func TestReportWeakestMatchFraction(t *testing.T) {
 	// signature-less members (synthetic report calls) omit the fraction
 	out.Reset()
 	empty := []item{{path: "/x/a.mkv", size: 1000}, {path: "/x/b.mkv", size: 900}}
-	tl.report(empty, [][]int{{0, 1}}, 0)
+	tl.report(empty, [][]int{{0, 1}}, [][2]int{{0, 1}}, 0)
 	if strings.Contains(out.String(), "reclaimable) - match") {
 		t.Errorf("members without signatures must not show a fraction: %s", out.String())
+	}
+}
+
+// TestReportPictureMatchFraction pins the picture group header's match
+// fraction: the share of the whole-frame hash's bits the two pictures
+// agree on (51 of 1024 differ → 95%), not a binary verdict.
+func TestReportPictureMatchFraction(t *testing.T) {
+	ha, hb := hashesKDiffer(51)
+	items := []item{
+		{path: "/x/a.jpg", size: 1000, width: 1920, height: 1080, codec: "mjpeg", isImage: true, bg: -1, hashes: [][vhash.HashLen]byte{ha}},
+		{path: "/x/b.jpg", size: 900, width: 1920, height: 1080, codec: "mjpeg", isImage: true, bg: -1, hashes: [][vhash.HashLen]byte{hb}},
+	}
+	out := &bytes.Buffer{}
+	tl := &tool{rep: ui.New(out, ui.Profile{}), cfg: &Config{MaxDist: 0.15}}
+	tl.report(items, [][]int{{0, 1}}, [][2]int{{0, 1}}, 0)
+	if !strings.Contains(out.String(), "- match 95%") {
+		t.Errorf("picture pair must report its bit agreement: %s", out.String())
 	}
 }
 
@@ -979,7 +1093,7 @@ func TestReportGroupOrderDeterministic(t *testing.T) {
 		sortGroups(items, groups)
 		out := &bytes.Buffer{}
 		tl := &tool{rep: ui.New(out, ui.Profile{})}
-		tl.report(items, groups, 0)
+		tl.report(items, groups, [][2]int{{0, 1}, {2, 3}}, 0)
 		if run == 0 {
 			first = out.String()
 			continue
