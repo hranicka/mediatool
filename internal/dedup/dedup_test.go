@@ -2,6 +2,7 @@ package dedup
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hranicka/mediatool/internal/ignore"
 	"github.com/hranicka/mediatool/internal/media"
@@ -1880,5 +1882,376 @@ func TestRollbackRenamesRefusesRecreatedOriginal(t *testing.T) {
 	}
 	if data, err := os.ReadFile(old); err != nil || string(data) != "backup" {
 		t.Errorf("backup must remain intact, data=%q err=%v", data, err)
+	}
+}
+
+// jsonTestItems builds a two-member video group with every quality field
+// populated (the first member outranks the second): identical signatures
+// give the group a 100% match fraction.
+func jsonTestItems() ([]item, [][]int, [][2]int) {
+	h := constantHash(0x5A)
+	hashes := [][vhash.HashLen]byte{h, h}
+	items := []item{
+		{path: "/lib/a.mkv", size: 5_000, width: 1920, height: 1080, codec: "hevc",
+			duration: 7320.5, hasDur: true, hdr: 2, bitDepth: 10,
+			videoBitRate: 15_000_000, overallBitRate: 20_000_000,
+			audioChannels: 6, audioStreams: 2, subtitles: 2, bg: 500, hashes: hashes},
+		{path: "/lib/b.mp4", size: 2_000, width: 1920, height: 1080, codec: "h264",
+			duration: 7310, hasDur: true, bitDepth: 8,
+			overallBitRate: 8_000_000, audioChannels: 2, bg: 500, hashes: hashes},
+	}
+	return items, [][]int{{0, 1}}, [][2]int{{0, 1}}
+}
+
+// marshalJSONReport renders a document the way -json does (single line) and
+// parses it back so the assertions see exactly what a consumer would.
+func marshalJSONReport(t *testing.T, doc jsonReport) map[string]any {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	if err := json.NewEncoder(buf).Encode(doc); err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON %q: %v", buf.String(), err)
+	}
+	return got
+}
+
+// wantKeys pins the exact key set of one JSON object.
+func wantKeys(t *testing.T, where string, m map[string]any, want ...string) {
+	t.Helper()
+	if len(m) != len(want) {
+		t.Errorf("%s keys = %v, want exactly %v", where, mapKeys(m), want)
+		return
+	}
+	for _, k := range want {
+		if _, ok := m[k]; !ok {
+			t.Errorf("%s missing key %q (has %v)", where, k, mapKeys(m))
+		}
+	}
+}
+
+func mapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+func jsonSub(t *testing.T, where string, m map[string]any, key string) map[string]any {
+	t.Helper()
+	sub, ok := m[key].(map[string]any)
+	if !ok {
+		t.Fatalf("%s.%s is not an object: %v", where, key, m[key])
+	}
+	return sub
+}
+
+func jsonArr(t *testing.T, where string, m map[string]any, key string) []any {
+	t.Helper()
+	arr, ok := m[key].([]any)
+	if !ok {
+		t.Fatalf("%s.%s is not an array: %v", where, key, m[key])
+	}
+	return arr
+}
+
+func jsonNum(t *testing.T, where string, m map[string]any, key string, want float64) {
+	t.Helper()
+	v, ok := m[key].(float64)
+	if !ok {
+		t.Fatalf("%s.%s is not a number: %v (%T)", where, key, m[key], m[key])
+	}
+	if v != want {
+		t.Errorf("%s.%s = %v, want %v", where, key, v, want)
+	}
+}
+
+func jsonStr(t *testing.T, where string, m map[string]any, key, want string) {
+	t.Helper()
+	v, ok := m[key].(string)
+	if !ok {
+		t.Fatalf("%s.%s is not a string: %v (%T)", where, key, m[key], m[key])
+	}
+	if v != want {
+		t.Errorf("%s.%s = %q, want %q", where, key, v, want)
+	}
+}
+
+// TestDedupJSONReportShape pins the -json document: its top-level keys, the
+// run summary, the group and member shapes with the ranking metrics, and
+// the apply-mode rename/failure fields. No ffmpeg is involved — the
+// document is built from crafted items and marshalled.
+func TestDedupJSONReportShape(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) jsonReport
+		check func(t *testing.T, doc map[string]any)
+	}{
+		{
+			name: "report-only pins the full shape",
+			setup: func(t *testing.T) jsonReport {
+				items, groups, pairs := jsonTestItems()
+				cfg := &Config{Dir: "/lib", MaxDist: 0.15}
+				return buildJSONReport(cfg, items, groups, pairs, 5, 4, nil, 90*time.Second)
+			},
+			check: func(t *testing.T, doc map[string]any) {
+				wantKeys(t, "root", doc, "version", "dir", "apply", "elapsed_seconds", "summary", "groups")
+				jsonStr(t, "root", doc, "dir", "/lib")
+				jsonNum(t, "root", doc, "elapsed_seconds", 90)
+				if apply, ok := doc["apply"].(bool); !ok || apply {
+					t.Errorf("root.apply = %v, want false", doc["apply"])
+				}
+				sum := jsonSub(t, "root", doc, "summary")
+				wantKeys(t, "summary", sum, "scanned", "candidates", "groups", "reclaimable_bytes")
+				jsonNum(t, "summary", sum, "scanned", 5)
+				jsonNum(t, "summary", sum, "candidates", 4)
+				jsonNum(t, "summary", sum, "groups", 1)
+				jsonNum(t, "summary", sum, "reclaimable_bytes", 2000)
+
+				groups := jsonArr(t, "root", doc, "groups")
+				if len(groups) != 1 {
+					t.Fatalf("want 1 group, got %d", len(groups))
+				}
+				g := groups[0].(map[string]any)
+				wantKeys(t, "group", g, "index", "match_fraction", "files", "total_bytes", "reclaimable_bytes", "members")
+				jsonNum(t, "group", g, "index", 1)
+				jsonNum(t, "group", g, "match_fraction", 1)
+				jsonNum(t, "group", g, "files", 2)
+				jsonNum(t, "group", g, "total_bytes", 7000)
+				jsonNum(t, "group", g, "reclaimable_bytes", 2000)
+
+				members := jsonArr(t, "group", g, "members")
+				if len(members) != 2 {
+					t.Fatalf("want 2 members, got %d", len(members))
+				}
+				keep := members[0].(map[string]any)
+				wantKeys(t, "member", keep, "path", "keeper", "width", "height", "codec",
+					"duration_seconds", "bytes", "bitrate_kbps", "audio_channels", "subtitles", "hdr", "bit_depth")
+				jsonStr(t, "member", keep, "path", "/lib/a.mkv")
+				jsonStr(t, "member", keep, "codec", "hevc")
+				jsonStr(t, "member", keep, "hdr", "hdr10")
+				if k, ok := keep["keeper"].(bool); !ok || !k {
+					t.Errorf("member 0 must be the keeper: %v", keep["keeper"])
+				}
+				jsonNum(t, "member", keep, "duration_seconds", 7320.5)
+				jsonNum(t, "member", keep, "bitrate_kbps", 20000) // max(overall, video) in kbps
+				jsonNum(t, "member", keep, "bit_depth", 10)
+				dup := members[1].(map[string]any)
+				if k, ok := dup["keeper"].(bool); !ok || k {
+					t.Errorf("member 1 must not be the keeper: %v", dup["keeper"])
+				}
+				jsonStr(t, "member", dup, "hdr", "sdr")
+			},
+		},
+		{
+			name: "picture member omits duration and bitrate",
+			setup: func(t *testing.T) jsonReport {
+				h := constantHash(0x5A)
+				items := []item{
+					{path: "poster.jpg", isImage: true, size: 2_000, width: 1920, height: 1080, codec: "mjpeg", bg: -1, hashes: [][vhash.HashLen]byte{h}},
+					{path: "fanart.png", isImage: true, size: 1_000, width: 1920, height: 1080, codec: "png", bg: -1, hashes: [][vhash.HashLen]byte{h}},
+				}
+				return buildJSONReport(&Config{Dir: "/lib", MaxDist: 0.15}, items, [][]int{{0, 1}}, [][2]int{{0, 1}}, 2, 0, nil, 0)
+			},
+			check: func(t *testing.T, doc map[string]any) {
+				members := jsonArr(t, "group", jsonArr(t, "root", doc, "groups")[0].(map[string]any), "members")
+				m := members[0].(map[string]any)
+				wantKeys(t, "picture member", m, "path", "keeper", "is_image", "width", "height", "codec", "bytes", "hdr")
+				if img, ok := m["is_image"].(bool); !ok || !img {
+					t.Errorf("is_image must be true for a picture: %v", m["is_image"])
+				}
+			},
+		},
+		{
+			name: "apply records renames and counts",
+			setup: func(t *testing.T) jsonReport {
+				items, groups, pairs := jsonTestItems()
+				ap := &applyResult{
+					renames: [][]renameOp{{{from: "/lib/b.mp4", to: "/lib/b.mp4.old"}}},
+					renamed: 1,
+				}
+				return buildJSONReport(&Config{Dir: "/lib", MaxDist: 0.15, Apply: true}, items, groups, pairs, 2, 2, ap, 0)
+			},
+			check: func(t *testing.T, doc map[string]any) {
+				if apply, ok := doc["apply"].(bool); !ok || !apply {
+					t.Errorf("root.apply must be true: %v", doc["apply"])
+				}
+				g := jsonArr(t, "root", doc, "groups")[0].(map[string]any)
+				wantKeys(t, "group", g, "index", "match_fraction", "files", "total_bytes", "reclaimable_bytes", "members", "renames")
+				renames := jsonArr(t, "group", g, "renames")
+				if len(renames) != 1 {
+					t.Fatalf("want 1 rename, got %d", len(renames))
+				}
+				rn := renames[0].(map[string]any)
+				wantKeys(t, "rename", rn, "from", "to")
+				jsonStr(t, "rename", rn, "from", "/lib/b.mp4")
+				jsonStr(t, "rename", rn, "to", "/lib/b.mp4.old")
+				sum := jsonSub(t, "root", doc, "summary")
+				jsonNum(t, "summary", sum, "applied_renames", 1)
+				jsonNum(t, "summary", sum, "failed_groups", 0)
+			},
+		},
+		{
+			name: "apply failure records the error and drops renames",
+			setup: func(t *testing.T) jsonReport {
+				items, groups, pairs := jsonTestItems()
+				ap := &applyResult{
+					failures: []groupFailure{{group: 0, path: "/lib/a.mkv", msg: "target already exists: /lib/b.mp4.old"}},
+				}
+				return buildJSONReport(&Config{Dir: "/lib", MaxDist: 0.15, Apply: true}, items, groups, pairs, 2, 2, ap, 0)
+			},
+			check: func(t *testing.T, doc map[string]any) {
+				g := jsonArr(t, "root", doc, "groups")[0].(map[string]any)
+				wantKeys(t, "group", g, "index", "match_fraction", "files", "total_bytes", "reclaimable_bytes", "members", "error")
+				jsonStr(t, "group", g, "error", "target already exists: /lib/b.mp4.old")
+				sum := jsonSub(t, "root", doc, "summary")
+				jsonNum(t, "summary", sum, "applied_renames", 0)
+				jsonNum(t, "summary", sum, "failed_groups", 1)
+			},
+		},
+		{
+			name: "empty run emits an empty groups array",
+			setup: func(t *testing.T) jsonReport {
+				return buildJSONReport(&Config{Dir: "/lib", MaxDist: 0.15}, nil, nil, nil, 0, 0, nil, 0)
+			},
+			check: func(t *testing.T, doc map[string]any) {
+				if arr, ok := doc["groups"].([]any); !ok || len(arr) != 0 {
+					t.Errorf("groups must be an empty array, got %v (%T)", doc["groups"], doc["groups"])
+				}
+			},
+		},
+		{
+			name: "self-similar and unknown fraction are flagged",
+			setup: func(t *testing.T) jsonReport {
+				// no signatures: the match fraction stays null; low background
+				// trips the self-similar caution
+				items := []item{
+					{path: "/x/a.mkv", size: 1000, bg: 60},
+					{path: "/x/b.mkv", size: 900, bg: 60},
+				}
+				return buildJSONReport(&Config{Dir: "/x", MaxDist: 0.15}, items, [][]int{{0, 1}}, [][2]int{{0, 1}}, 2, 0, nil, 0)
+			},
+			check: func(t *testing.T, doc map[string]any) {
+				g := jsonArr(t, "root", doc, "groups")[0].(map[string]any)
+				if doc["groups"].([]any)[0].(map[string]any)["match_fraction"] != nil {
+					t.Errorf("match_fraction must be null without signatures: %v", g["match_fraction"])
+				}
+				if ss, ok := g["self_similar"].(bool); !ok || !ss {
+					t.Errorf("self_similar must be true for low-detail members: %v", g["self_similar"])
+				}
+			},
+		},
+		{
+			name: "version is reported when set",
+			setup: func(t *testing.T) jsonReport {
+				old := version
+				SetVersion("9.9.9-test")
+				t.Cleanup(func() { version = old })
+				return buildJSONReport(&Config{Dir: "/lib", MaxDist: 0.15}, nil, nil, nil, 0, 0, nil, 0)
+			},
+			check: func(t *testing.T, doc map[string]any) {
+				jsonStr(t, "root", doc, "version", "9.9.9-test")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.check(t, marshalJSONReport(t, tc.setup(t)))
+		})
+	}
+}
+
+// TestDedupJSONRunAll pins the -json wiring end to end (fake ffmpeg, no
+// network): stdout (the human reporter writer) stays free of the report and
+// the JSON document carries the group with keeper and metrics.
+func TestDedupJSONRunAll(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "movie-a.mkv")
+	b := filepath.Join(dir, "movie-b.mp4")
+	writeFile(t, a, 2_000)
+	writeFile(t, b, 1_000)
+	group := map[string]int{"movie-a.mkv": 1, "movie-b.mp4": 1}
+	ff := &fakeFF{probeFor: func(src string) (string, bool) {
+		if filepath.Base(src) == "movie-a.mkv" {
+			return videoJSON("h264", 1920, 1080, "200.0"), true
+		}
+		return videoJSON("hevc", 1920, 1080, "198.0"), true
+	}, frameFor: contentFrames(group, 20)}
+
+	out := &bytes.Buffer{} // the human writer: -json mode redirects it to stderr
+	jsonBuf := &bytes.Buffer{}
+	tl := newDedupTool(dir, ff, out, Config{JSON: true})
+	tl.jsonOut = jsonBuf
+	if err := tl.runAll(); err != nil {
+		t.Fatalf("runAll: %v", err)
+	}
+	if strings.Contains(out.String(), "Duplicate content group") {
+		t.Errorf("the human report must not print in -json mode: %s", out.String())
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(jsonBuf.Bytes(), &doc); err != nil {
+		t.Fatalf("invalid JSON %q: %v", jsonBuf.String(), err)
+	}
+	groups := jsonArr(t, "root", doc, "groups")
+	if len(groups) != 1 {
+		t.Fatalf("want the one duplicate group, got %d: %s", len(groups), jsonBuf.String())
+	}
+	g := groups[0].(map[string]any)
+	members := jsonArr(t, "group", g, "members")
+	if len(members) != 2 {
+		t.Fatalf("want 2 members, got %d", len(members))
+	}
+	keep := members[0].(map[string]any)
+	jsonStr(t, "member", keep, "path", a)
+	if k, ok := keep["keeper"].(bool); !ok || !k {
+		t.Errorf("the bigger copy must be the keeper: %v", keep["keeper"])
+	}
+	if _, ok := g["renames"]; ok {
+		t.Errorf("report-only mode must not carry renames: %s", jsonBuf.String())
+	}
+}
+
+// TestDedupJSONApplyRunAll pins -json with -apply: the renames land in the
+// document (old -> new path) and on disk, and the summary counts them.
+func TestDedupJSONApplyRunAll(t *testing.T) {
+	dir := t.TempDir()
+	best := filepath.Join(dir, "poster.jpg")
+	low := filepath.Join(dir, "fanart.png")
+	writeFile(t, best, 2_000)
+	writeFile(t, low, 1_000)
+	same := func(string, float64) []byte { return patternFrame(42) }
+	ff := &fakeFF{probeFor: func(src string) (string, bool) {
+		if filepath.Base(src) == "poster.jpg" {
+			return imageJSON("mjpeg", 1920, 1080), true
+		}
+		return imageJSON("png", 1920, 1080), true
+	}, frameFor: same}
+
+	out := &bytes.Buffer{}
+	jsonBuf := &bytes.Buffer{}
+	tl := newDedupTool(dir, ff, out, Config{JSON: true, Apply: true})
+	tl.jsonOut = jsonBuf
+	if err := tl.runAll(); err != nil {
+		t.Fatalf("runAll: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(jsonBuf.Bytes(), &doc); err != nil {
+		t.Fatalf("invalid JSON %q: %v", jsonBuf.String(), err)
+	}
+	g := jsonArr(t, "root", doc, "groups")[0].(map[string]any)
+	renames := jsonArr(t, "group", g, "renames")
+	if len(renames) != 1 {
+		t.Fatalf("want 1 rename, got %d: %s", len(renames), jsonBuf.String())
+	}
+	rn := renames[0].(map[string]any)
+	jsonStr(t, "rename", rn, "from", low)
+	jsonStr(t, "rename", rn, "to", low+".old")
+	sum := jsonSub(t, "root", doc, "summary")
+	jsonNum(t, "summary", sum, "applied_renames", 1)
+	jsonNum(t, "summary", sum, "failed_groups", 0)
+	if _, err := os.Stat(low + ".old"); err != nil {
+		t.Errorf("the loser must be renamed on disk: %v", err)
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -62,18 +63,22 @@ type Config struct {
 	Verbose      bool
 	Apply        bool
 	Force        bool
+	JSON         bool
 }
 
 type tool struct {
-	r          run.Runner
-	ffmpegBin  string
-	ffprobeBin string
-	cfg        *Config
-	ignores    ignore.List
-	rep        *ui.Reporter
-	applied    *applyResult
-	cache      vhash.Cache
-	repMu      sync.Mutex
+	r           run.Runner
+	ffmpegBin   string
+	ffprobeBin  string
+	cfg         *Config
+	ignores     ignore.List
+	rep         *ui.Reporter
+	applied     *applyResult
+	cache       vhash.Cache
+	repMu       sync.Mutex
+	jsonOut     io.Writer // -json document writer (nil: stdout)
+	nScanned    int       // items that entered the comparison (-json summary)
+	nCandidates int       // duration-compatible items sampled (-json summary)
 }
 
 // item is one scanned file with its cheap metadata; frame signatures load
@@ -115,6 +120,7 @@ func Run(args []string) error {
 	fs.Var(cli.Ignores{Dst: &cfg.Ignores}, "i", "comma-separated substrings to ignore (also read from the dot ignore files)")
 	fs.BoolVar(&cfg.Apply, "apply", false, "rename lower-quality copies of each group to <file>.old (default: report only)")
 	fs.BoolVar(&cfg.Force, "force", false, "include self-similar (low-detail) pairs in the comparison (their matches may be spurious)")
+	fs.BoolVar(&cfg.JSON, "json", false, "print a single machine-readable JSON document to stdout instead of the human report (progress and warnings go to stderr)")
 	fs.BoolVar(&verbose, "v", false, "verbose/debug output")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -166,7 +172,14 @@ func Run(args []string) error {
 	ignores, warnings := ignore.Load(dir, "dedup", cfg.Ignores)
 	prof := ui.Detect(os.Stdout, os.Stderr)
 	prof.Verbose = cfg.Verbose
-	rep := ui.New(os.Stdout, prof)
+	out := io.Writer(os.Stdout)
+	if cfg.JSON {
+		// stdout carries the JSON document only: the human rendering
+		// (header, skips, summary) moves to stderr, plain and colorless
+		prof.Interactive = false
+		out = os.Stderr
+	}
+	rep := ui.New(out, prof)
 	for _, w := range warnings {
 		rep.Raw(ui.WarnTone, "warning: %s\n", w)
 	}
@@ -220,12 +233,14 @@ func (t *tool) runAll() error {
 
 	// phase 1: cheap metadata for every file
 	items := t.scan(files)
+	t.nScanned = len(items)
 	if n := countWithoutDuration(items); n > 0 {
 		t.rep.Note(fmt.Sprintf("note: %d file(s) have no container duration and cannot be sampled - they stay out of the comparison", n))
 	}
 
 	// phase 2: frame signatures only for the duration-compatible candidates
 	candidates := candidateIndices(items, t.cfg.Tolerance)
+	t.nCandidates = len(candidates)
 	t.extract(items, candidates)
 
 	// phase 3: the cheap screen passes candidate pairs, the dense
@@ -780,8 +795,14 @@ func positionalFraction(a, b [][vhash.HashLen]byte, maxBits int) float64 {
 
 // report prints the duplicate groups (already ordered by sortGroups), the
 // suggested keeper first, any applied renames or group failures, plus the
-// savings/apply footer and the summary.
+// savings/apply footer and the summary. With -json it emits the
+// machine-readable document instead (see json.go) and prints nothing
+// human-readable on stdout.
 func (t *tool) report(items []item, groups [][]int, pairs [][2]int, elapsed time.Duration) {
+	if t.cfg != nil && t.cfg.JSON {
+		t.reportJSON(items, groups, pairs, elapsed)
+		return
+	}
 	maxBits := 0
 	if t.cfg != nil {
 		maxBits = int(t.cfg.MaxDist * vhash.HashLen * 8)

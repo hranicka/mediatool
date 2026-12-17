@@ -24,7 +24,7 @@ make build      # dist/mediatool
 | `clean` | remove audio/subtitle tracks of non-whitelisted languages (default: cs + en) |
 | `ac3` | append AC3 640k compatibility tracks for DTS/TrueHD/FLAC audio |
 | `dup` | report duplicate audio tracks (read-only) |
-| `dedup` | report content duplicates, or rename lower-quality copies to `.old` with `-apply` |
+| `dedup` | report content duplicates (`-json` for machine-readable output), or rename lower-quality copies to `.old` with `-apply` |
 | `align` | append a dubbed audio track timed by frame matching (single pair or directory batch) |
 | `enhance` | AI-upscale with Real-ESRGAN and re-encode to HEVC 1080p |
 | `version` | print the version |
@@ -154,7 +154,8 @@ language tag within one file. Useful before `clean`.
 ```
 mediatool dedup [-frames 10] [-min-match 0.8] [-max-dist 0.15]
                 [-verify-frames 30] [-verify-match 0.8] [-tolerance 5]
-                [-jobs N] [-cache-dir dir] [-no-cache] [-apply] [-force] [-i list] <dir>
+                [-jobs N] [-cache-dir dir] [-no-cache] [-apply] [-force]
+                [-json] [-i list] <dir>
 ```
 
 Finds media files that carry the **same content** across the library —
@@ -252,6 +253,22 @@ many copies were renamed and that the space is reclaimable only once the
 are connected components of pairwise matches, so a member renamed by
 `-apply` may have matched another duplicate rather than the keeper
 directly.
+
+`-json` prints a single machine-readable JSON document on stdout instead
+of the human report (for scripts and media library managers that parse
+groups instead of scraping text); progress and warnings move to stderr and
+the exit codes are unchanged. The document carries the run metadata
+(`version`, `dir`, `apply`, `elapsed_seconds` and a `summary` with
+`scanned`/`candidates`/`groups`/`reclaimable_bytes`, plus
+`applied_renames`/`failed_groups` under `-apply`) and one object per
+group: `index` (the same numbering as the human report), the
+`match_fraction` of its weakest connecting pair (`null` when unknown),
+byte totals, a `self_similar` caution flag, the `members` — absolute
+`path`, `keeper`, and the ranking metrics (`width`/`height`, `codec`,
+`duration_seconds`, `bytes`, `bitrate_kbps`, `audio_channels`,
+`subtitles`, `hdr`, `bit_depth`) — and, under `-apply`, the group's
+`renames` (`from` → `to`) or its `error` when the group rolled back.
+Fields that do not apply are omitted.
 
 ### align
 

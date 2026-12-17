@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **`dedup -json`** — a machine-readable output mode for scripts and media
+  library managers: one JSON document on stdout (run summary counts,
+  per-group index/match fraction/byte totals, members with the ranking
+  metrics and the keeper flag, and — under `-apply` — the group's renames
+  or its failure message) instead of the human report. Progress and
+  warnings move to stderr and the exit codes are unchanged; the default
+  human output is untouched.
+
 ## 2.2.0
 
 - **`dedup` reworked for speed: sparse frame sampling replaces the

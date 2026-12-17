@@ -56,6 +56,7 @@ func main() {
 	case "dup":
 		err = dup.Run(os.Args[2:])
 	case "dedup":
+		dedup.SetVersion(version)
 		err = dedup.Run(os.Args[2:])
 	case "enhance":
 		err = enhance.Run(os.Args[2:])
