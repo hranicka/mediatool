@@ -20,6 +20,7 @@ make build      # dist/mediatool
 
 | Command | Purpose |
 |---|---|
+| `analyze` | plan convert/clean/ac3 verdicts for a target (read-only; `-json` for machine-readable output) |
 | `convert` | re-encode video to HEVC/AV1 via presets (movie, tv, tablet, camera, lowq, chromecast) |
 | `clean` | remove audio/subtitle tracks of non-whitelisted languages (default: cs + en) |
 | `ac3` | append AC3 640k compatibility tracks for DTS/TrueHD/FLAC audio |
@@ -37,7 +38,7 @@ Run `mediatool <command> -h` for the full flag list of each command.
 mediatool convert [-p movie|tv|tablet|camera|lowq|chromecast]
                   [-c hevc|av1] [-e auto|nvenc|qsv|vaapi|sw] [-q cq] [-r height]
                   [-a copy|aac[:bitrate[:channels]]|ac3[:bitrate]] [-tonemap]
-                  [-vaapi_device dev] [-i list] [-f] [-n] <dir|file>
+                  [-vaapi_device dev] [-i list] [-f] [-n] [-json] <dir|file>
 ```
 
 Presets bundle the common workflows; every preset value is overridable by
@@ -101,11 +102,20 @@ multipass to spend bits better on motion and grain.
 - Outputs are adopted only when smaller and at least 99 % of the source
   duration (and, with appended AC3 tracks, only when every track survived);
   otherwise the original stays untouched.
+- `-json` prints a single machine-readable JSON document on stdout instead
+  of the human output (progress and warnings move to stderr; exit codes are
+  unchanged): run metadata (`schema_version`, `version`, `command`,
+  `dry_run`, `target`, `elapsed_seconds`), a `summary`
+  (`done`/`skipped`/`failed`/`bytes_in`/`bytes_out`) and one entry per
+  processed file in process order with `status` (`done`/`would_change`/
+  `skipped`/`failed`), stable `reason_code`/`reason`, byte counts, final
+  `output` and kept `backup` paths, `details` plan/cleanup lines and
+  `error` for failures.
 
 ### clean
 
 ```
-mediatool clean [-l cs,en] [-e] [-old] [-i list] [-n] <dir|file>
+mediatool clean [-l cs,en] [-e] [-old] [-i list] [-n] [-json] <dir|file>
 ```
 
 Removes audio and subtitle tracks whose language tag is outside the
@@ -125,12 +135,13 @@ With `-old` the command switches to a deletion mode: it removes the
 `.old` backup files of previous runs instead of cleaning tracks (the
 target may be a directory or a single `.old` file; `-l`/`-e` do not
 apply). Honors the ignore rules and `-n`; the summary reports the freed
-space.
+space. `-json` emits the same machine-readable report schema as `convert`
+(command `clean`).
 
 ### ac3
 
 ```
-mediatool ac3 [-b 448000] [-l lang] [-i list] [-n] <dir|file>
+mediatool ac3 [-b 448000] [-l lang] [-i list] [-n] [-json] <dir|file>
 ```
 
 For audio in DTS/TrueHD/FLAC without an AC3 track of the same language,
@@ -138,7 +149,31 @@ appends an AC3 640k track (video and everything else copied). An existing
 AC3 track counts as "already converted" for its language unless it is a
 commentary track, below `-b` (bit/s, so the default 448000 = 448 kbps), or
 has an unknown bitrate with fewer than 6 channels. E-AC3 is never converted
-(both playback targets decode it).
+(both playback targets decode it). `-json` emits the same machine-readable
+report schema as `convert` (command `ac3`).
+
+### analyze
+
+```
+mediatool analyze [-p movie|tv|tablet|camera|lowq] [-c hevc|av1]
+                  [-l cs,en] [-i list] [-json] <dir|file>
+```
+
+Read-only planner for the library-touching commands: probes each media file
+once (no encoder probing and no GPU work) and reports what `convert`
+(preset/codec, forced off), `clean` (whitelist from `-l`, sole tracks kept)
+and `ac3` (min bitrate 448000, no language gate) would do, including each
+command's ignore files (the shared ignore file and `-i` apply to all three).
+Cover-art video streams count as cleanable. `-json` prints one document on
+stdout (`schema_version`, `version`, `command: "analyze"`, `dry_run: true`,
+`target`, `elapsed_seconds`, a `summary` with
+`files`/`convertible`/`cleanable`/`ac3_needed`/`ignored`/`failed` and one
+entry per file with `status: "ok"` or `"error"`, `size_bytes`,
+`duration_seconds`, `old_backup` and the `convert`/`clean`/`ac3` verdicts
+with stable statuses, reason codes, track refs (`ordinal`/`lang`/`codec`)
+and plan lines). A probe failure marks the entry `status: "error"` with the
+error text; the command exits non-zero after emitting the report when any
+file failed.
 
 ### dup
 
@@ -424,7 +459,7 @@ path — directory and file names both count; `#` comments allowed):
 | File | Read by |
 |---|---|
 | `.mediatool-ignore` in the target dir | all commands |
-| `.mediatool-convert-ignore` / `.mediatool-clean-ignore` / `.mediatool-ac3-ignore` / `.mediatool-enhance-ignore` / `.mediatool-align-ignore` | their command — per-command ignore lists, e.g. "not to clean" vs "not to re-encode" |
+| `.mediatool-convert-ignore` / `.mediatool-clean-ignore` / `.mediatool-ac3-ignore` / `.mediatool-enhance-ignore` / `.mediatool-align-ignore` | their command (analyze honors convert/clean/ac3) — per-command ignore lists, e.g. "not to clean" vs "not to re-encode" |
 | `.hevcconverter-ignore` / `.cleaner-ignore` / `.ac3converter-ignore` / `.enhance-ignore` | deprecated pre-2.0 per-command names, still honored with a rename warning |
 | `-i "a,b"` CLI list | all commands |
 

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **`mediatool analyze`** — a read-only planner for the library-touching
+  commands: probes each file once (no encoder probing or GPU work) and emits
+  machine-readable verdicts for `convert` (preset/codec, forced off),
+  `clean` (whitelist from `-l`, sole tracks kept, cover art removable) and
+  `ac3` (448 kbps threshold, no language gate), honoring each command's
+  ignore files, with plan lines, track refs, Dolby Vision/container/codec
+  blockers, probe errors and summary counts. `-json` prints one
+  `schema_version` 1 document on stdout (version wired from `main`).
+- **`convert -json`, `clean -json`, `ac3 -json`** — one machine-readable
+  JSON report on stdout instead of the human output (progress and warnings
+  move to stderr; exit codes unchanged; the report is emitted before a
+  failure error). Per-file entries carry status
+  (`done`/`would_change`/`skipped`/`failed`), stable reason codes and human
+  reasons, byte counts, final output and kept `.old` backup paths, plan
+  detail lines and errors; the human output is untouched. The shared pure
+  `convert.PlanFile`/`clean.PlanFile` planners back both the commands and
+  `analyze` so verdicts cannot drift.
 - **`dedup -json`** — a machine-readable output mode for scripts and media
   library managers: one JSON document on stdout (run summary counts,
   per-group index/match fraction/byte totals, members with the ranking

@@ -7,6 +7,7 @@ package clean
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/hranicka/mediatool/internal/ignore"
 	"github.com/hranicka/mediatool/internal/media"
 	"github.com/hranicka/mediatool/internal/probe"
+	"github.com/hranicka/mediatool/internal/report"
 	"github.com/hranicka/mediatool/internal/run"
 	"github.com/hranicka/mediatool/internal/ui"
 	"github.com/hranicka/mediatool/internal/walk"
@@ -35,6 +37,7 @@ type Config struct {
 	DryRun    bool
 	NoBackup  bool
 	Verbose   bool
+	JSON      bool
 }
 
 type tool struct {
@@ -50,14 +53,35 @@ type tool struct {
 	cleaned, untouched, failed int
 	bytesIn, bytesOut          int64
 	failures                   []ui.Failure
+	results                    []report.Result
+	jsonOut                    io.Writer
 }
 
 // fail renders the standard "Error: ..." line and records the failure for
-// the summary.
+// the summary and the -json report.
 func (t *tool) fail(path, msg string) {
 	t.rep.Fail(msg, "")
 	t.failures = append(t.failures, ui.Failure{Path: path, Msg: msg})
 	t.failed++
+	t.results = append(t.results, report.Result{Path: path, Status: report.StatusFailed, Error: msg})
+}
+
+// recordSkip records a skipped file for the -json report and renders the
+// skip line.
+func (t *tool) recordSkip(i, n int, path, reason, code string) {
+	t.rep.Skip(i, n, path, reason)
+	t.untouched++
+	t.results = append(t.results, report.Result{
+		Path: path, Status: report.StatusSkipped, ReasonCode: code, Reason: reason,
+	})
+}
+
+// recordIgnored records an ignored file for the -json report without
+// altering the human skip counters.
+func (t *tool) recordIgnored(path string) {
+	t.results = append(t.results, report.Result{
+		Path: path, Status: report.StatusSkipped, ReasonCode: report.ReasonIgnored, Reason: "ignored",
+	})
 }
 
 // swap puts the new file in place, honoring -no-backup. Returns the backup
@@ -80,6 +104,7 @@ func Run(args []string) error {
 	fs.Var(cli.Ignores{Dst: &cfg.Ignores}, "i", "comma-separated substrings to ignore (also read from the dot ignore files)")
 	fs.BoolVar(&cfg.DryRun, "n", false, "dry run: list what would be removed")
 	fs.BoolVar(&cfg.NoBackup, "no-backup", false, "replace files in place without keeping .old backups (the originals are removed)")
+	fs.BoolVar(&cfg.JSON, "json", false, "print a single machine-readable JSON document to stdout instead of the human output (progress and warnings go to stderr)")
 	fs.BoolVar(&verbose, "v", false, "verbose/debug output")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -114,7 +139,14 @@ func Run(args []string) error {
 	ignores, warnings := ignore.Load(cli.IgnoresDir(target), "clean", cfg.Ignores)
 	prof := ui.Detect(os.Stdout, os.Stderr)
 	prof.Verbose = cfg.Verbose
-	rep := ui.New(os.Stdout, prof)
+	repOut := os.Stdout
+	if cfg.JSON {
+		// stdout carries the JSON document only: the human rendering moves
+		// to stderr, plain and colorless
+		prof.Interactive = false
+		repOut = os.Stderr
+	}
+	rep := ui.New(repOut, prof)
 	for _, w := range warnings {
 		rep.Raw(ui.WarnTone, "warning: %s\n", w)
 	}
@@ -193,16 +225,19 @@ func (t *tool) runAll() error {
 		for i, path := range files {
 			if t.ignores.Match(path) {
 				t.rep.Skip(i+1, len(files), path, "ignored")
+				t.recordIgnored(path)
 				continue
 			}
 			t.processFile(i+1, len(files), path)
 		}
 	} else if t.ignores.Match(target) {
 		t.rep.Skip(1, 1, target, "ignored")
+		t.recordIgnored(target)
 	} else {
 		t.processFile(1, 1, target)
 	}
 
+	elapsed := time.Since(start)
 	t.rep.Summary("Done.", "Cleaned", "untouched", ui.Outcome{
 		Done:     t.cleaned,
 		Skipped:  t.untouched,
@@ -210,17 +245,15 @@ func (t *tool) runAll() error {
 		BytesIn:  t.bytesIn,
 		BytesOut: t.bytesOut,
 		Failures: t.failures,
-		Elapsed:  time.Since(start),
+		Elapsed:  elapsed,
 	})
+	if t.cfg.JSON {
+		t.reportJSON(elapsed)
+	}
 	if t.failed > 0 {
 		return fmt.Errorf("%d file(s) failed", t.failed)
 	}
 	return nil
-}
-
-func (t *tool) skip(i, n int, path, reason string) {
-	t.rep.Skip(i, n, path, reason)
-	t.untouched++
 }
 
 // runOld removes the .old backup files of previous runs (-old mode): a
@@ -253,21 +286,24 @@ func (t *tool) runOld() error {
 	t.rep.Found(len(files))
 	for i, path := range files {
 		if t.ignores.Match(path) {
-			t.rep.Skip(i+1, len(files), path, "ignored")
-			t.untouched++
+			t.recordSkip(i+1, len(files), path, "ignored", report.ReasonIgnored)
 			continue
 		}
 		t.removeOld(i+1, len(files), path)
 	}
 
+	elapsed := time.Since(start)
 	t.rep.Summary("Done.", "Removed", "kept", ui.Outcome{
 		Done:     t.cleaned,
 		Skipped:  t.untouched,
 		Failed:   t.failed,
 		BytesIn:  t.bytesIn,
 		Failures: t.failures,
-		Elapsed:  time.Since(start),
+		Elapsed:  elapsed,
 	})
+	if t.cfg.JSON {
+		t.reportJSON(elapsed)
+	}
 	if t.failed > 0 {
 		return fmt.Errorf("%d file(s) failed", t.failed)
 	}
@@ -278,8 +314,7 @@ func (t *tool) runOld() error {
 // a .old file is refused - only the tool's own backups are removable here.
 func (t *tool) removeOld(i, n int, path string) {
 	if !strings.HasSuffix(filepath.Base(path), ".old") {
-		t.rep.Skip(i, n, path, "not a .old file")
-		t.untouched++
+		t.recordSkip(i, n, path, "not a .old file", report.ReasonOther)
 		return
 	}
 	st, err := os.Stat(path)
@@ -292,6 +327,9 @@ func (t *tool) removeOld(i, n int, path string) {
 		t.rep.Would("Would remove", i, n, path, size)
 		t.cleaned++
 		t.bytesIn += st.Size()
+		t.results = append(t.results, report.Result{
+			Path: path, Status: report.StatusWouldChange, BytesBefore: st.Size(), Output: path,
+		})
 		return
 	}
 	if err := os.Remove(path); err != nil {
@@ -301,6 +339,16 @@ func (t *tool) removeOld(i, n int, path string) {
 	t.rep.Removed(i, n, path, size)
 	t.cleaned++
 	t.bytesIn += st.Size()
+	t.results = append(t.results, report.Result{
+		Path: path, Status: report.StatusDone, BytesBefore: st.Size(), Output: path,
+	})
+}
+
+// TrackRef is a machine-readable reference to one input stream.
+type TrackRef struct {
+	Ordinal int    `json:"ordinal"`
+	Lang    string `json:"lang"`
+	Codec   string `json:"codec"`
 }
 
 // TrackPlan is the audio/subtitle removal plan for one file under a
@@ -315,6 +363,10 @@ type TrackPlan struct {
 	KeptSubs    int
 	Lines       []string
 	SoleKept    []string
+
+	RemoveAudioRefs []TrackRef
+	RemoveSubsRefs  []TrackRef
+	SoleKeptRefs    []TrackRef
 }
 
 // PlanTracks classifies audio and subtitle tracks against the whitelist —
@@ -326,38 +378,92 @@ func PlanTracks(info *probe.Info, whitelist []string, purgeSole bool) TrackPlan 
 	plan := TrackPlan{KeptAudio: src.audio, KeptSubs: src.subtitle}
 	for _, ta := range info.ByType()[probe.TypeAudio] {
 		lang := ta.Stream.Tags.Language
+		ref := TrackRef{Ordinal: ta.Ordinal, Lang: lang, Codec: ta.Stream.CodecName}
 		if media.LangKept(lang, whitelist) {
 			continue
 		}
 		if src.audio == 1 && !purgeSole {
 			plan.SoleKept = append(plan.SoleKept, fmt.Sprintf("keep audio #%d (%s, lang '%s') - sole audio track", ta.Ordinal, ta.Stream.CodecName, media.LangDisplay(lang)))
+			plan.SoleKeptRefs = append(plan.SoleKeptRefs, ref)
 			continue
 		}
 		plan.RemoveAudio = append(plan.RemoveAudio, ta.Ordinal)
+		plan.RemoveAudioRefs = append(plan.RemoveAudioRefs, ref)
 		plan.Lines = append(plan.Lines, fmt.Sprintf("remove audio #%d (%s, lang '%s')", ta.Ordinal, ta.Stream.CodecName, media.LangDisplay(lang)))
 		plan.KeptAudio--
 	}
 	for _, ts := range info.ByType()[probe.TypeSubtitle] {
 		lang := ts.Stream.Tags.Language
+		ref := TrackRef{Ordinal: ts.Ordinal, Lang: lang, Codec: ts.Stream.CodecName}
 		if media.LangKept(lang, whitelist) {
 			continue
 		}
 		if src.subtitle == 1 && !purgeSole {
 			plan.SoleKept = append(plan.SoleKept, fmt.Sprintf("keep subtitle #%d (%s, lang '%s') - sole subtitle track", ts.Ordinal, ts.Stream.CodecName, media.LangDisplay(lang)))
+			plan.SoleKeptRefs = append(plan.SoleKeptRefs, ref)
 			continue
 		}
 		plan.RemoveSubs = append(plan.RemoveSubs, ts.Ordinal)
+		plan.RemoveSubsRefs = append(plan.RemoveSubsRefs, ref)
 		plan.Lines = append(plan.Lines, fmt.Sprintf("remove subtitle #%d (%s, lang '%s')", ts.Ordinal, ts.Stream.CodecName, media.LangDisplay(lang)))
 		plan.KeptSubs--
 	}
 	return plan
 }
 
-// broadcastContainer reports whether path is a broadcast/dump container
+// FilePlan is the complete clean decision for one probed file: cover-art
+// removals plus the whitelist track plan. NoRealVideo marks files clean
+// refuses (clean only removes tracks from files with real video).
+type FilePlan struct {
+	NoRealVideo     bool
+	CoverArt        []TrackRef
+	RemoveAudio     []TrackRef
+	RemoveSubtitles []TrackRef
+	SoleKept        []TrackRef
+	SoleKeptLines   []string
+	Lines           []string
+	RemoveArgs      []string
+	keep            counts
+}
+
+// PlanFile classifies one probed file with the clean command's rules: cover
+// art is always removed and audio/subtitle tracks outside the whitelist are
+// dropped unless they are the sole track of their type (unless purgeSole).
+func PlanFile(info *probe.Info, whitelist []string, purgeSole bool) FilePlan {
+	src := countStreams(info)
+	var plan FilePlan
+	if src.video == 0 {
+		plan.NoRealVideo = true
+		return plan
+	}
+	tp := PlanTracks(info, whitelist, purgeSole)
+	for _, tv := range info.ByType()[probe.TypeVideo] {
+		if media.IsCoverArt(tv.Stream) {
+			plan.RemoveArgs = append(plan.RemoveArgs, "-map", fmt.Sprintf("-0:v:%d", tv.Ordinal))
+			plan.Lines = append(plan.Lines, fmt.Sprintf("remove cover art video #%d (%s)", tv.Ordinal, tv.Stream.CodecName))
+			plan.CoverArt = append(plan.CoverArt, TrackRef{Ordinal: tv.Ordinal, Lang: tv.Stream.Tags.Language, Codec: tv.Stream.CodecName})
+		}
+	}
+	for _, o := range tp.RemoveAudio {
+		plan.RemoveArgs = append(plan.RemoveArgs, "-map", fmt.Sprintf("-0:a:%d", o))
+	}
+	for _, o := range tp.RemoveSubs {
+		plan.RemoveArgs = append(plan.RemoveArgs, "-map", fmt.Sprintf("-0:s:%d", o))
+	}
+	plan.Lines = append(plan.Lines, tp.Lines...)
+	plan.RemoveAudio = tp.RemoveAudioRefs
+	plan.RemoveSubtitles = tp.RemoveSubsRefs
+	plan.SoleKept = tp.SoleKeptRefs
+	plan.SoleKeptLines = tp.SoleKept
+	plan.keep = counts{video: src.video, audio: tp.KeptAudio, subtitle: tp.KeptSubs}
+	return plan
+}
+
+// BroadcastContainer reports whether path is a broadcast/dump container
 // clean cannot remux losslessly: it only maps video/audio/subtitles (so
 // data streams like teletext are dropped) and would rewrite the container
 // under the original name. convert handles these formats instead.
-func broadcastContainer(path string) bool {
+func BroadcastContainer(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".ts", ".mts", ".m2ts", ".mpg", ".mpeg":
 		return true
@@ -366,50 +472,34 @@ func broadcastContainer(path string) bool {
 }
 
 func (t *tool) processFile(i, n int, path string) {
-	if broadcastContainer(path) {
-		t.skip(i, n, path, "broadcast container; clean only handles mkv/mp4")
+	if BroadcastContainer(path) {
+		t.recordSkip(i, n, path, "broadcast container; clean only handles mkv/mp4", report.ReasonBroadcastContainer)
 		return
 	}
 	info, err := probe.Probe(t.r, t.ffprobeBin, path)
 	if err != nil {
-		t.skip(i, n, path, fmt.Sprintf("cannot probe: %v", err))
+		t.recordSkip(i, n, path, fmt.Sprintf("cannot probe: %v", err), report.ReasonProbeError)
 		return
 	}
 
-	src := countStreams(info)
-	if src.video == 0 {
-		t.skip(i, n, path, "no real video stream")
+	plan := PlanFile(info, t.whitelist, t.cfg.PurgeSole)
+	if plan.NoRealVideo {
+		t.recordSkip(i, n, path, "no real video stream", report.ReasonNoRealVideo)
 		return
 	}
-
-	// decide removals: cover art plus the whitelisted-track plan
-	trackPlan := PlanTracks(info, t.whitelist, t.cfg.PurgeSole)
-	var removeArgs []string
-	var plan []string
-	for _, tv := range info.ByType()[probe.TypeVideo] {
-		if media.IsCoverArt(tv.Stream) {
-			removeArgs = append(removeArgs, "-map", fmt.Sprintf("-0:v:%d", tv.Ordinal))
-			plan = append(plan, fmt.Sprintf("remove cover art video #%d (%s)", tv.Ordinal, tv.Stream.CodecName))
-		}
-	}
-	for _, o := range trackPlan.RemoveAudio {
-		removeArgs = append(removeArgs, "-map", fmt.Sprintf("-0:a:%d", o))
-	}
-	for _, o := range trackPlan.RemoveSubs {
-		removeArgs = append(removeArgs, "-map", fmt.Sprintf("-0:s:%d", o))
-	}
-	plan = append(plan, trackPlan.Lines...)
-	keep := counts{video: src.video, audio: trackPlan.KeptAudio, subtitle: trackPlan.KeptSubs}
 
 	// foreign sole tracks survive the sole-track rule; surface that as a
 	// notice even when nothing else is removed (the file stays untouched)
-	for _, s := range trackPlan.SoleKept {
+	for _, s := range plan.SoleKeptLines {
 		t.rep.Notice(i, n, path, s)
 	}
 
-	if len(removeArgs) == 0 {
+	if len(plan.RemoveArgs) == 0 {
 		t.rep.OK(i, n, path, "nothing to remove")
 		t.untouched++
+		t.results = append(t.results, report.Result{
+			Path: path, Status: report.StatusSkipped, ReasonCode: report.ReasonNothingToRemove, Reason: "nothing to remove",
+		})
 		return
 	}
 
@@ -422,8 +512,11 @@ func (t *tool) processFile(i, n int, path string) {
 	}
 
 	if t.cfg.DryRun {
-		t.rep.Would("Would clean", i, n, path, media.HumanBytes(srcSize), plan...)
+		t.rep.Would("Would clean", i, n, path, media.HumanBytes(srcSize), plan.Lines...)
 		t.cleaned++
+		t.results = append(t.results, report.Result{
+			Path: path, Status: report.StatusWouldChange, BytesBefore: srcSize, Output: path, Details: plan.Lines,
+		})
 		return
 	}
 
@@ -432,7 +525,7 @@ func (t *tool) processFile(i, n int, path string) {
 		srcDur = time.Duration(d * float64(time.Second))
 	}
 	fileStart := time.Now()
-	t.rep.Start("Cleaning", i, n, path, media.HumanBytes(srcSize), srcDur, plan...)
+	t.rep.Start("Cleaning", i, n, path, media.HumanBytes(srcSize), srcDur, plan.Lines...)
 
 	var fmtName string
 	switch strings.ToLower(filepath.Ext(path)) {
@@ -453,7 +546,7 @@ func (t *tool) processFile(i, n int, path string) {
 
 	args := []string{"-hide_banner", "-loglevel", "error", "-stats", "-nostdin", "-y", "-i", path,
 		"-map", "0:v", "-map", "0:a?", "-map", "0:s?"}
-	args = append(args, removeArgs...)
+	args = append(args, plan.RemoveArgs...)
 	args = append(args, "-c", "copy", "-map_metadata:g", "0:g", "-max_muxing_queue_size", "4096", "-f", fmtName, tmp)
 	var onStats func(elapsed time.Duration, speed string)
 	if t.rep.Interactive() && !t.cfg.Verbose {
@@ -464,7 +557,7 @@ func (t *tool) processFile(i, n int, path string) {
 		return
 	}
 
-	if !t.gatesPass(path, tmp, info, keep) {
+	if !t.gatesPass(path, tmp, info, plan.keep) {
 		return
 	}
 
@@ -485,6 +578,10 @@ func (t *tool) processFile(i, n int, path string) {
 	t.bytesIn += srcSize
 	t.bytesOut += newSize
 	t.cleaned++
+	t.results = append(t.results, report.Result{
+		Path: path, Status: report.StatusDone, BytesBefore: srcSize, BytesAfter: newSize,
+		Output: path, Backup: backupPath, Details: plan.Lines,
+	})
 }
 
 // gatesPass verifies duration and the exact planned stream counts of the

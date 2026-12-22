@@ -170,11 +170,11 @@ func jsonMemberFor(it item, keeper bool) jsonMember {
 func buildJSONReport(cfg *Config, items []item, groups [][]int, pairs [][2]int, scanned, candidates int, ap *applyResult, elapsed time.Duration) jsonReport {
 	doc := jsonReport{
 		Version:  version,
-		Apply:    cfg.Apply,
 		ElapsedS: elapsed.Seconds(),
 		Groups:   []jsonGroup{},
 	}
 	if cfg != nil {
+		doc.Apply = cfg.Apply
 		doc.Dir = cfg.Dir
 	}
 	doc.Summary.Scanned = scanned

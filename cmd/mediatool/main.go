@@ -9,6 +9,7 @@ import (
 
 	"github.com/hranicka/mediatool/internal/ac3"
 	"github.com/hranicka/mediatool/internal/align"
+	"github.com/hranicka/mediatool/internal/analyze"
 	"github.com/hranicka/mediatool/internal/clean"
 	"github.com/hranicka/mediatool/internal/convert"
 	"github.com/hranicka/mediatool/internal/dedup"
@@ -24,6 +25,7 @@ const usageText = `MediaTool 2.0 — media library compaction and management.
 Usage: mediatool <command> [flags]
 
 Commands:
+  analyze   plan convert/clean/ac3 verdicts (read-only)
   convert   re-encode video to HEVC/AV1 via presets (movie/tv/tablet/camera)
   clean     remove audio/subtitle tracks of non-whitelisted languages
   ac3       append AC3 compatibility tracks for DTS/TrueHD/FLAC audio
@@ -47,11 +49,17 @@ func main() {
 
 	var err error
 	switch os.Args[1] {
+	case "analyze":
+		analyze.SetVersion(version)
+		err = analyze.Run(os.Args[2:])
 	case "convert":
+		convert.SetVersion(version)
 		err = convert.Run(os.Args[2:])
 	case "clean":
+		clean.SetVersion(version)
 		err = clean.Run(os.Args[2:])
 	case "ac3":
+		ac3.SetVersion(version)
 		err = ac3.Run(os.Args[2:])
 	case "dup":
 		err = dup.Run(os.Args[2:])

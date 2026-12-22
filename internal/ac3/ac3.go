@@ -8,6 +8,7 @@ package ac3
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/hranicka/mediatool/internal/ignore"
 	"github.com/hranicka/mediatool/internal/media"
 	"github.com/hranicka/mediatool/internal/probe"
+	"github.com/hranicka/mediatool/internal/report"
 	"github.com/hranicka/mediatool/internal/run"
 	"github.com/hranicka/mediatool/internal/ui"
 	"github.com/hranicka/mediatool/internal/walk"
@@ -36,6 +38,7 @@ type Config struct {
 	DryRun   bool
 	NoBackup bool
 	Verbose  bool
+	JSON     bool
 }
 
 type tool struct {
@@ -50,14 +53,35 @@ type tool struct {
 	converted, untouched, failed int
 	bytesIn, bytesOut            int64
 	failures                     []ui.Failure
+	results                      []report.Result
+	jsonOut                      io.Writer
 }
 
 // fail renders the standard "Error: ..." line and records the failure for
-// the summary.
+// the summary and the -json report.
 func (t *tool) fail(path, msg string) {
 	t.rep.Fail(msg, "")
 	t.failures = append(t.failures, ui.Failure{Path: path, Msg: msg})
 	t.failed++
+	t.results = append(t.results, report.Result{Path: path, Status: report.StatusFailed, Error: msg})
+}
+
+// recordSkip renders a skip line, counts the file as untouched and records
+// it for the -json report.
+func (t *tool) recordSkip(i, n int, path, reason, code string) {
+	t.rep.Skip(i, n, path, reason)
+	t.untouched++
+	t.results = append(t.results, report.Result{
+		Path: path, Status: report.StatusSkipped, ReasonCode: code, Reason: reason,
+	})
+}
+
+// recordIgnored records an ignored file for the -json report without
+// altering the human skip counters.
+func (t *tool) recordIgnored(path string) {
+	t.results = append(t.results, report.Result{
+		Path: path, Status: report.StatusSkipped, ReasonCode: report.ReasonIgnored, Reason: "ignored",
+	})
 }
 
 // swap puts the converted file in place, honoring -no-backup. Returns the
@@ -79,6 +103,7 @@ func Run(args []string) error {
 	fs.Var(cli.Ignores{Dst: &cfg.Ignores}, "i", "comma-separated substrings to ignore (also read from the dot ignore files)")
 	fs.BoolVar(&cfg.DryRun, "n", false, "dry run: list what would be converted")
 	fs.BoolVar(&cfg.NoBackup, "no-backup", false, "replace files in place without keeping .old backups (the originals are removed)")
+	fs.BoolVar(&cfg.JSON, "json", false, "print a single machine-readable JSON document to stdout instead of the human output (progress and warnings go to stderr)")
 	fs.BoolVar(&verbose, "v", false, "verbose/debug output")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -106,7 +131,14 @@ func Run(args []string) error {
 	ignores, warnings := ignore.Load(cli.IgnoresDir(target), "ac3", cfg.Ignores)
 	prof := ui.Detect(os.Stdout, os.Stderr)
 	prof.Verbose = cfg.Verbose
-	rep := ui.New(os.Stdout, prof)
+	repOut := os.Stdout
+	if cfg.JSON {
+		// stdout carries the JSON document only: the human rendering moves
+		// to stderr, plain and colorless
+		prof.Interactive = false
+		repOut = os.Stderr
+	}
+	rep := ui.New(repOut, prof)
 	for _, w := range warnings {
 		rep.Raw(ui.WarnTone, "warning: %s\n", w)
 	}
@@ -157,16 +189,19 @@ func (t *tool) runAll() error {
 		for i, path := range files {
 			if t.ignores.Match(path) {
 				t.rep.Skip(i+1, len(files), path, "ignored")
+				t.recordIgnored(path)
 				continue
 			}
 			t.processFile(i+1, len(files), path)
 		}
 	} else if t.ignores.Match(target) {
 		t.rep.Skip(1, 1, target, "ignored")
+		t.recordIgnored(target)
 	} else {
 		t.processFile(1, 1, target)
 	}
 
+	elapsed := time.Since(start)
 	t.rep.Summary("Done.", "Converted", "untouched", ui.Outcome{
 		Done:     t.converted,
 		Skipped:  t.untouched,
@@ -174,8 +209,11 @@ func (t *tool) runAll() error {
 		BytesIn:  t.bytesIn,
 		BytesOut: t.bytesOut,
 		Failures: t.failures,
-		Elapsed:  time.Since(start),
+		Elapsed:  elapsed,
 	})
+	if t.cfg.JSON {
+		t.reportJSON(elapsed)
+	}
 	if t.failed > 0 {
 		return fmt.Errorf("%d file(s) failed", t.failed)
 	}
@@ -258,8 +296,7 @@ func CountTracks(info *probe.Info) (total, ac3 int) {
 func (t *tool) processFile(i, n int, path string) {
 	info, err := probe.Probe(t.r, t.ffprobeBin, path)
 	if err != nil {
-		t.rep.Skip(i, n, path, fmt.Sprintf("cannot probe: %v", err))
-		t.untouched++
+		t.recordSkip(i, n, path, fmt.Sprintf("cannot probe: %v", err), report.ReasonProbeError)
 		return
 	}
 
@@ -273,8 +310,7 @@ func (t *tool) processFile(i, n int, path string) {
 			}
 		}
 		if !hasGate {
-			t.rep.Skip(i, n, path, fmt.Sprintf("no '%s' audio track", t.cfg.GateLang))
-			t.untouched++
+			t.recordSkip(i, n, path, fmt.Sprintf("no '%s' audio track", t.cfg.GateLang), report.ReasonOther)
 			return
 		}
 	}
@@ -285,6 +321,9 @@ func (t *tool) processFile(i, n int, path string) {
 	if len(toConvert) == 0 {
 		t.rep.OK(i, n, path, "nothing to convert")
 		t.untouched++
+		t.results = append(t.results, report.Result{
+			Path: path, Status: report.StatusSkipped, ReasonCode: report.ReasonNothingToConvert, Reason: "nothing to convert",
+		})
 		return
 	}
 
@@ -304,6 +343,9 @@ func (t *tool) processFile(i, n int, path string) {
 	if t.cfg.DryRun {
 		t.rep.Would("Would convert", i, n, path, media.HumanBytes(srcSize), trackLines...)
 		t.converted++
+		t.results = append(t.results, report.Result{
+			Path: path, Status: report.StatusWouldChange, BytesBefore: srcSize, Output: path, Details: trackLines,
+		})
 		return
 	}
 
@@ -376,6 +418,10 @@ func (t *tool) processFile(i, n int, path string) {
 	t.bytesIn += srcSize
 	t.bytesOut += newSize
 	t.converted++
+	t.results = append(t.results, report.Result{
+		Path: path, Status: report.StatusDone, BytesBefore: srcSize, BytesAfter: newSize,
+		Output: path, Backup: backupPath, Details: trackLines,
+	})
 }
 
 // gatesPass verifies that every original stream survived plus the appended

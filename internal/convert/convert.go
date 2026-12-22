@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -24,13 +25,13 @@ import (
 
 	"github.com/hranicka/mediatool/internal/ac3"
 	"github.com/hranicka/mediatool/internal/backup"
-	"github.com/hranicka/mediatool/internal/clean"
 	"github.com/hranicka/mediatool/internal/cli"
 	"github.com/hranicka/mediatool/internal/encoders"
 	"github.com/hranicka/mediatool/internal/gates"
 	"github.com/hranicka/mediatool/internal/ignore"
 	"github.com/hranicka/mediatool/internal/media"
 	"github.com/hranicka/mediatool/internal/probe"
+	"github.com/hranicka/mediatool/internal/report"
 	"github.com/hranicka/mediatool/internal/run"
 	"github.com/hranicka/mediatool/internal/ui"
 	"github.com/hranicka/mediatool/internal/walk"
@@ -71,6 +72,7 @@ type Config struct {
 	NoBackup    bool
 	Verbose     bool
 	VaapiDevice string
+	JSON        bool
 }
 
 type tool struct {
@@ -89,14 +91,46 @@ type tool struct {
 	converted, skipped, failed int
 	bytesIn, bytesOut          int64
 	failures                   []ui.Failure
+	results                    []report.Result
+	jsonOut                    io.Writer
+}
+
+// failAt renders the standard "Error: ..." line and records the failure for
+// the summary and the -json report; displayPath names the failure list
+// entry while resultPath identifies the processed file.
+func (t *tool) failAt(displayPath, resultPath, msg, detail string) {
+	t.rep.Fail(msg, detail)
+	t.failures = append(t.failures, ui.Failure{Path: displayPath, Msg: msg})
+	t.failed++
+	errText := msg
+	if detail != "" {
+		errText = msg + ": " + detail
+	}
+	t.results = append(t.results, report.Result{Path: resultPath, Status: report.StatusFailed, Error: errText})
 }
 
 // fail renders the standard "Error: ..." line and records the failure for
-// the summary.
+// the summary and the -json report.
 func (t *tool) fail(path, msg, detail string) {
-	t.rep.Fail(msg, detail)
-	t.failures = append(t.failures, ui.Failure{Path: path, Msg: msg})
-	t.failed++
+	t.failAt(path, path, msg, detail)
+}
+
+// skipWithCode renders a skip line, counts the file as skipped and records
+// it with a stable reason code for the -json report.
+func (t *tool) skipWithCode(i, n int, path, reason, code string) {
+	t.rep.Skip(i, n, path, reason)
+	t.skipped++
+	t.results = append(t.results, report.Result{
+		Path: path, Status: report.StatusSkipped, ReasonCode: code, Reason: reason,
+	})
+}
+
+// recordIgnored records an ignored file for the -json report without
+// altering the human skip counters.
+func (t *tool) recordIgnored(path string) {
+	t.results = append(t.results, report.Result{
+		Path: path, Status: report.StatusSkipped, ReasonCode: report.ReasonIgnored, Reason: "ignored",
+	})
 }
 
 // streamGate records the stream counts the output must carry; the
@@ -136,6 +170,7 @@ func Run(args []string) error {
 	fs.BoolVar(&cfg.Force, "f", false, "force re-encoding of sources that are not H.264")
 	fs.BoolVar(&cfg.DryRun, "n", false, "dry run: list what would be done")
 	fs.BoolVar(&cfg.NoBackup, "no-backup", false, "replace files in place without keeping .old backups (the originals are removed)")
+	fs.BoolVar(&cfg.JSON, "json", false, "print a single machine-readable JSON document to stdout instead of the human output (progress and warnings go to stderr)")
 	fs.BoolVar(&verbose, "v", false, "verbose/debug output")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -194,7 +229,15 @@ func Run(args []string) error {
 	var candidates []encoders.Kind
 	prof := ui.Detect(os.Stdout, os.Stderr)
 	prof.Verbose = cfg.Verbose
-	rep := ui.New(os.Stdout, prof)
+	repOut := os.Stdout
+	if cfg.JSON {
+		// stdout carries the JSON document only: the human rendering
+		// (header, encoder probe, skips, summary) moves to stderr, plain
+		// and colorless
+		prof.Interactive = false
+		repOut = os.Stderr
+	}
+	rep := ui.New(repOut, prof)
 	if cfg.Enc == "auto" {
 		candidates = encoders.Candidates(cfg.Codec)
 	} else {
@@ -232,6 +275,43 @@ func Run(args []string) error {
 		rep:        rep,
 		guard:      run.NewTmpGuard(),
 	}).runAll()
+}
+
+// planConfig builds the shared planner inputs from the command config.
+func (t *tool) planConfig() PlanConfig {
+	return PlanConfig{
+		Mode:        t.cfg.Mode,
+		Codec:       t.cfg.Codec,
+		CQ:          t.cfg.CQ,
+		ScaleHeight: t.cfg.ScaleHeight,
+		Tonemap:     t.cfg.Tonemap,
+		Force:       t.cfg.Force,
+		NoBackup:    t.cfg.NoBackup,
+		Whitelist:   t.whitelist,
+	}
+}
+
+// convertPlanReasonCode maps the shared planner reason to the -json report
+// reason_code vocabulary.
+func convertPlanReasonCode(code string) string {
+	switch code {
+	case "no_video", "no_usable_video":
+		return report.ReasonNoUsableVideo
+	case "multiple_video_streams":
+		return report.ReasonMultipleVideoStreams
+	case "dolby_vision":
+		return report.ReasonDolbyVision
+	case "backup_exists":
+		return report.ReasonBackupExists
+	case "not_convertible_codec":
+		return report.ReasonNotConvertibleCodec
+	case "output_exists":
+		return report.ReasonOutputExists
+	case "already_chromecast":
+		return report.ReasonAlreadyChromecast
+	default:
+		return report.ReasonOther
+	}
 }
 
 // selectEncoder probes candidates one by one, echoing the bash progress
@@ -390,16 +470,19 @@ func (t *tool) runAll() error {
 		for i, path := range files {
 			if t.ignores.Match(path) {
 				t.rep.Skip(i+1, len(files), path, "ignored")
+				t.recordIgnored(path)
 				continue
 			}
 			t.processFile(i+1, len(files), path)
 		}
 	} else if t.ignores.Match(target) {
 		t.rep.Skip(1, 1, target, "ignored")
+		t.recordIgnored(target)
 	} else {
 		t.processFile(1, 1, target)
 	}
 
+	elapsed := time.Since(start)
 	t.rep.Summary("Done.", "Converted", "skipped", ui.Outcome{
 		Done:     t.converted,
 		Skipped:  t.skipped,
@@ -407,17 +490,15 @@ func (t *tool) runAll() error {
 		BytesIn:  t.bytesIn,
 		BytesOut: t.bytesOut,
 		Failures: t.failures,
-		Elapsed:  time.Since(start),
+		Elapsed:  elapsed,
 	})
+	if t.cfg.JSON {
+		t.reportJSON(elapsed)
+	}
 	if t.failed > 0 {
 		return fmt.Errorf("%d file(s) failed", t.failed)
 	}
 	return nil
-}
-
-func (t *tool) skip(i, n int, path, reason string) {
-	t.rep.Skip(i, n, path, reason)
-	t.skipped++
 }
 
 func (t *tool) processFile(i, n int, path string) {
@@ -425,116 +506,38 @@ func (t *tool) processFile(i, n int, path string) {
 
 	info, err := probe.Probe(t.r, t.ffprobeBin, path)
 	if err != nil {
-		t.skip(i, n, path, fmt.Sprintf("cannot probe: %v", err))
+		t.skipWithCode(i, n, path, fmt.Sprintf("cannot probe: %v", err), report.ReasonProbeError)
 		return
 	}
 
-	// only one real (non-cover-art) video stream is convertible; a second
-	// one means 3D MVC or similar, which a re-encode would break
-	byType := info.ByType()
-	var real []probe.Typed
-	var cover []int
-	for _, tv := range byType[probe.TypeVideo] {
-		if media.IsCoverArt(tv.Stream) {
-			cover = append(cover, tv.Ordinal)
-		} else {
-			real = append(real, tv)
-		}
-	}
-	if len(real) != 1 {
-		if len(real) == 0 {
-			if len(byType[probe.TypeVideo]) > 0 {
-				t.skip(i, n, path, "no usable video stream, only cover art")
-			} else {
-				t.skip(i, n, path, "no usable video stream")
-			}
-		} else {
-			t.skip(i, n, path, "multiple video streams, e.g. 3D MVC - not safe to re-encode")
-		}
-		return
-	}
-	v := real[0].Stream
-
-	// tonemap decision: only HDR sources change, a plain re-encode keeps HDR
-	tonemapped := cfg.Tonemap && isHDRSource(v)
-
-	// downscale only when the source is taller than the target
-	scaling := cfg.ScaleHeight > 0 && v.Height > cfg.ScaleHeight
-	scaleInfo := ""
-	if cfg.ScaleHeight > 0 {
-		if scaling {
-			scaleInfo = fmt.Sprintf("downscale %dx%d -> %dp", v.Width, v.Height, cfg.ScaleHeight)
-		} else {
-			scaleInfo = fmt.Sprintf("size %dx%d, no downscale to %dp", v.Width, v.Height, cfg.ScaleHeight)
-		}
-	}
-
-	// Dolby Vision: hardware HEVC encoders cannot rewrite the DV RPU
-	// layer, a re-encode downgrades the file to plain HDR10/SDR
-	if info.IsDolbyVision() && !cfg.Force {
-		t.skip(i, n, path, "Dolby Vision would be lost in re-encode")
-		return
-	}
-	if info.IsDolbyVision() {
+	fp := PlanFile(info, path, t.planConfig())
+	if fp.DVForced {
 		t.rep.Notice(i, n, path, "Forcing re-encode of Dolby Vision source (DV layer WILL be lost)")
 	}
-	if info.IsHDR10Plus() {
+	if fp.HDR10Plus {
 		t.rep.Note(fmt.Sprintf("  note: HDR10+ dynamic metadata will be dropped, static HDR10 stays: %s", path))
 	}
-
-	var outFmt string
-	var muxArgs []string
-	var outPath string
-	switch cfg.Mode {
-	case encoders.ModeChromecast:
-		base := filepath.Base(path)
-		if strings.HasSuffix(base, "_CC4_FIXED.mkv") {
-			t.skip(i, n, path, "already a Chromecast conversion")
-			return
-		}
-		outPath = filepath.Join(filepath.Dir(path), strings.TrimSuffix(base, filepath.Ext(path))+"_CC4_FIXED.mkv")
-		if _, err := os.Stat(outPath); err == nil {
-			t.skip(i, n, path, fmt.Sprintf("output %s already exists", outPath))
-			return
-		}
-		outFmt = "matroska"
-	default:
-		if !cfg.NoBackup {
-			backupPath := path + ".old"
-			if _, err := os.Stat(backupPath); err == nil {
-				t.skip(i, n, path, fmt.Sprintf("backup %s already exists", backupPath))
-				return
-			}
-		}
-		if !convertibleSource(v.CodecName) && !cfg.Force {
-			t.skip(i, n, path, fmt.Sprintf("video codec is '%s', not convertible (want h264 or vc1)", v.CodecName))
-			return
-		}
-		if !convertibleSource(v.CodecName) {
-			t.rep.Notice(i, n, path, fmt.Sprintf("Forcing re-encode of %s source", v.CodecName))
-		}
-		// container rule: MKV stays MKV; other sources mux to MP4 only when
-		// they carry nothing MP4 would lose (video+audio only), otherwise to
-		// MKV to preserve subtitles/teletext/attachments. The output extension
-		// follows the container; the original is kept as <source>.old.
-		switch {
-		case strings.EqualFold(filepath.Ext(path), ".mkv"):
-			outFmt = "matroska"
-			outPath = path
-		case onlyVideoAudio(info):
-			outFmt = "mp4"
-			muxArgs = []string{"-movflags", "+use_metadata_tags+faststart"}
-			outPath = withExt(path, ".mp4")
-		default:
-			outFmt = "matroska"
-			outPath = withExt(path, ".mkv")
-		}
-		if outPath != path {
-			if _, err := os.Stat(outPath); err == nil {
-				t.skip(i, n, path, fmt.Sprintf("output %s already exists", outPath))
-				return
-			}
-		}
+	if fp.CodecForced {
+		t.rep.Notice(i, n, path, fmt.Sprintf("Forcing re-encode of %s source", fp.Video.Stream.CodecName))
+	}
+	if fp.SkipReason != "" {
+		t.skipWithCode(i, n, path, fp.SkipReason, convertPlanReasonCode(fp.ReasonCode))
+		return
+	}
+	v := fp.Video.Stream
+	cover := fp.Cover
+	tonemapped := fp.Tonemapped
+	scaling := fp.Scaling
+	scaleInfo := fp.ScaleInfo
+	outPath := fp.OutputPath
+	outFmt := fp.OutFmt
+	muxArgs := fp.MuxArgs
+	keptAudio := fp.KeptAudio
+	keptSubs := fp.KeptSubs
+	dropArgs := fp.DropArgs
+	cleanupLines := fp.CleanupLines
+	for _, s := range fp.SoleKept {
+		t.rep.Notice(i, n, path, s)
 	}
 
 	plan := t.enc.PlanInfo(cfg.Mode, cfg.CQ, 0)
@@ -544,37 +547,6 @@ func (t *tool) processFile(i, n int, path string) {
 	}
 	if st, err := os.Stat(path); err == nil {
 		srcSize = st.Size()
-	}
-
-	// track cleanup: drop audio/subtitle tracks outside the language
-	// whitelist (the clean command's rules; sole tracks stay)
-	var dropArgs []string
-	var cleanupLines []string
-	keptAudio := byType[probe.TypeAudio]
-	keptSubs := len(byType[probe.TypeSubtitle])
-	if len(t.whitelist) > 0 {
-		tp := clean.PlanTracks(info, t.whitelist, false)
-		for _, o := range tp.RemoveAudio {
-			dropArgs = append(dropArgs, "-map", fmt.Sprintf("-0:a:%d", o))
-		}
-		for _, o := range tp.RemoveSubs {
-			dropArgs = append(dropArgs, "-map", fmt.Sprintf("-0:s:%d", o))
-		}
-		dropped := map[int]bool{}
-		for _, o := range tp.RemoveAudio {
-			dropped[o] = true
-		}
-		var kept []probe.Typed
-		for _, ta := range keptAudio {
-			if !dropped[ta.Ordinal] {
-				kept = append(kept, ta)
-			}
-		}
-		keptAudio, keptSubs = kept, tp.KeptSubs
-		cleanupLines = tp.Lines
-		for _, s := range tp.SoleKept {
-			t.rep.Notice(i, n, path, s)
-		}
 	}
 
 	if cfg.DryRun {
@@ -588,12 +560,21 @@ func (t *tool) processFile(i, n int, path string) {
 			t.rep.Would("Would convert", i, n, path, fmt.Sprintf("%s, %s%s", media.HumanBytes(srcSize), plan, scaleSuffix(scaleInfo)), details...)
 		}
 		t.converted++
+		jsonDetails := []string{fmt.Sprintf("plan: %s%s", plan, scaleSuffix(scaleInfo))}
+		jsonDetails = append(jsonDetails, cleanupLines...)
+		if outPath != path {
+			jsonDetails = append(jsonDetails, "output: "+outPath)
+		}
+		t.results = append(t.results, report.Result{
+			Path: path, Status: report.StatusWouldChange, BytesBefore: srcSize,
+			Output: outPath, Details: jsonDetails,
+		})
 		return
 	}
 
 	// bitrate-capped modes target a fraction of the source video bitrate
 	// per file; the plan line is computed once the bitrate is known
-	srcKbps := sourceVideoKbps(real[0].Stream, info, srcSize)
+	srcKbps := sourceVideoKbps(fp.Video.Stream, info, srcSize)
 	plan = t.enc.PlanInfo(cfg.Mode, cfg.CQ, srcKbps)
 
 	details := []string{fmt.Sprintf("plan: %s%s", plan, scaleSuffix(scaleInfo))}
@@ -637,13 +618,13 @@ func (t *tool) processFile(i, n int, path string) {
 		gate.subs = keptSubs
 	case appended > 0:
 		gate.check = true
-		gate.audio = len(byType[probe.TypeAudio]) + appended
+		gate.audio = countStreamsOfType(info, probe.TypeAudio) + appended
 		gate.subs = -1
 	}
 
 	attempts := t.attemptsFor(v, tonemapped, scaling)
 	if len(attempts) == 0 {
-		t.skip(i, n, path, fmt.Sprintf("tonemap requested but the %s backend cannot tonemap and ffmpeg has no libplacebo filter", t.enc.Label))
+		t.skipWithCode(i, n, path, fmt.Sprintf("tonemap requested but the %s backend cannot tonemap and ffmpeg has no libplacebo filter", t.enc.Label), report.ReasonOther)
 		return
 	}
 
@@ -680,6 +661,7 @@ func (t *tool) processFile(i, n int, path string) {
 			t.rep.Raw(ui.BadTone, "Interrupted, %s left untouched.\n", path)
 			t.failures = append(t.failures, ui.Failure{Path: path, Msg: "interrupted"})
 			t.failed++
+			t.results = append(t.results, report.Result{Path: path, Status: report.StatusFailed, Error: "interrupted"})
 			return
 		}
 		slog.Debug("encode attempt failed", "path", path, "attempt", i+1, "err", err)
@@ -698,15 +680,23 @@ func (t *tool) processFile(i, n int, path string) {
 
 	if cfg.Mode == encoders.ModeChromecast {
 		if err := os.Rename(tmp, outPath); err != nil {
-			t.fail(outPath, fmt.Sprintf("cannot finalize %s: %v", outPath, err), "")
+			t.failAt(outPath, path, fmt.Sprintf("cannot finalize %s: %v", outPath, err), "")
 			return
 		}
 		t.rep.Success("Created", outPath, 0, 0, "", time.Since(fileStart))
 		t.converted++
+		afterSize := int64(0)
+		if st, err := os.Stat(outPath); err == nil {
+			afterSize = st.Size()
+		}
+		t.results = append(t.results, report.Result{
+			Path: path, Status: report.StatusDone, BytesBefore: srcSize, BytesAfter: afterSize,
+			Output: outPath, Details: details,
+		})
 		return
 	}
 
-	t.verifyAndSwap(i, n, path, outPath, tmp, info, srcSize, gate, time.Since(fileStart))
+	t.verifyAndSwap(i, n, path, outPath, tmp, info, srcSize, gate, time.Since(fileStart), details)
 }
 
 func scaleSuffix(scaleInfo string) string {
@@ -956,7 +946,7 @@ func sourceVideoKbps(v probe.Stream, info *probe.Info, srcSize int64) int {
 // .old backup (or removes the original outright under -no-backup). outPath
 // is the final name (it differs from path when the output container changes
 // the extension); the backup keeps the source name.
-func (t *tool) verifyAndSwap(i, n int, path, outPath, tmp string, info *probe.Info, srcSize int64, gate streamGate, took time.Duration) {
+func (t *tool) verifyAndSwap(i, n int, path, outPath, tmp string, info *probe.Info, srcSize int64, gate streamGate, took time.Duration, details []string) {
 	srcDur, srcOK := info.Duration()
 	tmpInfo, err := probe.Probe(t.r, t.ffprobeBin, tmp)
 	if err != nil {
@@ -989,8 +979,12 @@ func (t *tool) verifyAndSwap(i, n int, path, outPath, tmp string, info *probe.In
 	}
 	if !gates.Shrunk(st.Size(), srcSize) {
 		// historical rendering: the path glues to the closing paren
-		t.rep.SkipInline(i, n, path, fmt.Sprintf("re-encode is not smaller: %s -> %s", media.HumanBytes(srcSize), media.HumanBytes(st.Size())))
+		reason := fmt.Sprintf("re-encode is not smaller: %s -> %s", media.HumanBytes(srcSize), media.HumanBytes(st.Size()))
+		t.rep.SkipInline(i, n, path, reason)
 		t.skipped++
+		t.results = append(t.results, report.Result{
+			Path: path, Status: report.StatusSkipped, ReasonCode: report.ReasonOther, Reason: reason,
+		})
 		return
 	}
 
@@ -1000,13 +994,12 @@ func (t *tool) verifyAndSwap(i, n int, path, outPath, tmp string, info *probe.In
 	if si, err := os.Stat(path); err == nil {
 		srcMod = si.ModTime()
 	}
-	backupPath := path + ".old"
+	var backupPath string
 	var swapErr error
 	if t.cfg.NoBackup {
-		backupPath = ""
 		swapErr = backup.ReplaceTo(path, tmp, outPath)
 	} else {
-		_, swapErr = backup.SwapTo(path, tmp, outPath)
+		backupPath, swapErr = backup.SwapTo(path, tmp, outPath)
 	}
 	if swapErr != nil {
 		t.fail(path, swapErr.Error(), "")
@@ -1023,4 +1016,8 @@ func (t *tool) verifyAndSwap(i, n int, path, outPath, tmp string, info *probe.In
 	t.bytesIn += srcSize
 	t.bytesOut += st.Size()
 	t.converted++
+	t.results = append(t.results, report.Result{
+		Path: path, Status: report.StatusDone, BytesBefore: srcSize, BytesAfter: st.Size(),
+		Output: outPath, Backup: backupPath, Details: details,
+	})
 }
