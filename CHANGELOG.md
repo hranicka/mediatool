@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.2.0
 
 - **`mediatool analyze`** — a read-only planner for the library-touching
   commands: probes each file once (no encoder probing or GPU work) and emits
@@ -26,9 +26,6 @@
   or its failure message) instead of the human report. Progress and
   warnings move to stderr and the exit codes are unchanged; the default
   human output is untouched.
-
-## 2.2.0
-
 - **`dedup` reworked for speed: sparse frame sampling replaces the
   whole-file decode** — duplicate detection now samples `-frames` (default
   10) evenly spread frames per file with fast input seeks (ffmpeg decodes
