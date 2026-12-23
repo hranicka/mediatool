@@ -80,7 +80,7 @@ func Run(args []string) error {
 	var presetName, codecArg, langArg string
 	fs.StringVar(&presetName, "p", "movie", "preset: movie, tv, tablet, camera, lowq")
 	fs.StringVar(&codecArg, "c", string(encoders.CodecHEVC), "output codec: hevc (default) or av1")
-	fs.StringVar(&langArg, "l", "cs,en", "keep only audio/subtitle tracks of these languages (comma-separated, e.g. cs,en)")
+	fs.StringVar(&langArg, "l", "cs,en", "keep only audio/subtitle tracks of these languages (comma-separated, ISO 639 codes and names all match)")
 	fs.Var(cli.Ignores{Dst: &cfg.Ignores}, "i", "comma-separated substrings to ignore (also read from the dot ignore files)")
 	fs.BoolVar(&cfg.JSON, "json", false, "print a single machine-readable JSON document to stdout instead of the human report")
 	if err := fs.Parse(args); err != nil {

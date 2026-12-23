@@ -80,8 +80,8 @@ multipass to spend bits better on motion and grain.
   the `ac3` command's rules, in the same encode pass.
 - **Track cleanup** (`-l cs,en`): audio and subtitle tracks outside the
   language whitelist are dropped during the encode, by the `clean`
-  command's rules (whitelist expansion, untagged and reserved `qaa`–`qtz`
-  tracks always stay, sole tracks are never removed). The plan lines list
+  command's rules (ISO 639 alias expansion, untagged and reserved
+  `qaa`–`qtz` tracks always stay, sole tracks are never removed). The plan lines list
   every removal; a stream-count gate verifies the output. E.g. the classic
   one-shot library sweep: `mediatool convert -q 22 -l cs,en <dir>`.
 - **Deinterlace is automatic**: sources flagged interlaced (field order
@@ -119,8 +119,10 @@ mediatool clean [-l cs,en] [-e] [-old] [-i list] [-n] [-json] <dir|file>
 ```
 
 Removes audio and subtitle tracks whose language tag is outside the
-whitelist (`cs,en` expand to cs/ces/cze/cz and en/eng; full names like
-`English`/`Czech` match too). Missing/und/unknown tags and the reserved
+whitelist (any ISO 639 alias matches: 2-letter codes, 3-letter codes, the
+bibliographic variant and full English names — `fr`, `fra`, `fre`,
+`French` all count as the same language; `cz` is accepted as Czech).
+Missing/und/unknown tags and the reserved
 local-use codes `qaa`–`qtz` (broadcast "original audio") always count as
 kept. A stream is kept when it is the only track of its type unless `-e`
 (flagged with a notice). Cover-art video streams are always removed. Pure
@@ -453,20 +455,27 @@ cleaned on exit and on interrupt.
 ## Ignore files
 
 A file is skipped when its path contains **any** entry from any of these
-(union; one plain substring per line, matched literally against the full
-path — directory and file names both count; `#` comments allowed):
+(union; one plain substring per line, matched case-insensitively against
+the full path — directory and file names both count; surrounding whitespace
+ignored and `#` comments allowed):
 
 | File | Read by |
 |---|---|
-| `.mediatool-ignore` in the target dir | all commands |
+| `.mediatool-ignore` in the target dir or any subdirectory | all commands |
 | `.mediatool-convert-ignore` / `.mediatool-clean-ignore` / `.mediatool-ac3-ignore` / `.mediatool-enhance-ignore` / `.mediatool-align-ignore` | their command (analyze honors convert/clean/ac3) — per-command ignore lists, e.g. "not to clean" vs "not to re-encode" |
 | `.hevcconverter-ignore` / `.cleaner-ignore` / `.ac3converter-ignore` / `.enhance-ignore` | deprecated pre-2.0 per-command names, still honored with a rename warning |
 | `-i "a,b"` CLI list | all commands |
 
-Files are looked up in the target directory **and every ancestor up to the
-filesystem root** (like a flat gitignore hierarchy; for a single-file target
-the search starts at the file's directory), so an ignore file in `/foo` or
-`/foo/bar` also governs `mediatool clean /foo/bar/baz`.
+Files are looked up in the target directory, **every ancestor up to the
+filesystem root**, and (for directory targets) **every subdirectory along
+each file's path** (like a flat gitignore hierarchy; for a single-file
+target the search starts at the file's directory), so an ignore file in
+`/foo` or `/foo/bar` also governs `mediatool clean /foo/bar/baz`, and one
+placed in a library subfolder governs only that folder's subtree.
+
+Media walks also skip hidden entries (dot-prefixed files and directories,
+including AppleDouble `._*`) and directories marked with a `.nomedia` file,
+so library bins and other hidden trees are never scanned.
 
 ## Conventions
 

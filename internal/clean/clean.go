@@ -98,7 +98,7 @@ func Run(args []string) error {
 	fs := flag.NewFlagSet("clean", flag.ExitOnError)
 	var cfg Config
 	var verbose bool
-	fs.StringVar(&cfg.Langs, "l", "cs,en", "whitelist languages, comma separated (cs/en expand to their alias spellings)")
+	fs.StringVar(&cfg.Langs, "l", "cs,en", "whitelist languages, comma separated (ISO 639 codes and names all match)")
 	fs.BoolVar(&cfg.PurgeSole, "e", false, "purge even the only track of its type when its language is not whitelisted")
 	fs.BoolVar(&cfg.RemoveOld, "old", false, "remove the .old backup files of previous runs instead of cleaning tracks (-l/-e do not apply)")
 	fs.Var(cli.Ignores{Dst: &cfg.Ignores}, "i", "comma-separated substrings to ignore (also read from the dot ignore files)")

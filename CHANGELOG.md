@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.2.1
+
+- **`clean` / `convert -l` / `analyze -l` generic language aliases** — the
+  whitelist now matches every ISO 639 spelling of a language (2-letter code,
+  3-letter code, bibliographic variant and full English name), not just the
+  hardcoded Czech/English aliases: `-l cs,en,fr` keeps French tracks tagged
+  `fre`/`fra`/`French` too, on audio and subtitles alike.
+- **Ignore files cover nested media paths** — directory runs now also load
+  `.mediatool-*` ignore files from subdirectories along each file's path
+  (each file's ignore scope is its own subtree); entries match
+  case-insensitively and surrounding whitespace/BOM is ignored, so a casing
+  difference between an entry and the path no longer lets a file through.
+- **Media walks skip hidden and `.nomedia` trees** — dot-prefixed files and
+  directories (library trash bins, AppleDouble files) and directories
+  carrying a `.nomedia` marker are excluded from every media/image/old-file
+  walk.
+
 ## 2.2.0
 
 - **`mediatool analyze`** — a read-only planner for the library-touching

@@ -10,6 +10,7 @@ import (
 
 	"github.com/hranicka/mediatool/internal/ignore"
 	"github.com/hranicka/mediatool/internal/media"
+	"github.com/hranicka/mediatool/internal/probe"
 	"github.com/hranicka/mediatool/internal/run"
 	"github.com/hranicka/mediatool/internal/ui"
 )
@@ -554,5 +555,27 @@ func TestRunAllWithIgnores(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Skipping (ignored)") {
 		t.Errorf("ignore skip line missing: %s", out.String())
+	}
+}
+
+func TestPlanTracksKeepsOriginalLanguageAliases(t *testing.T) {
+	info := &probe.Info{Streams: []probe.Stream{
+		{CodecName: "h264", CodecType: probe.TypeVideo},
+		{CodecName: "truehd", CodecType: probe.TypeAudio, Tags: probe.Tags{Language: "fre"}},
+		{CodecName: "eac3", CodecType: probe.TypeAudio, Tags: probe.Tags{Language: "fra"}},
+		{CodecName: "ac3", CodecType: probe.TypeAudio, Tags: probe.Tags{Language: "cze"}},
+		{CodecName: "dts", CodecType: probe.TypeAudio, Tags: probe.Tags{Language: "ger"}},
+		{CodecName: "subrip", CodecType: probe.TypeSubtitle, Tags: probe.Tags{Language: "French"}},
+		{CodecName: "subrip", CodecType: probe.TypeSubtitle, Tags: probe.Tags{Language: "German"}},
+	}}
+	// The whitelist carries the original language as a 2-letter code; both
+	// French audio tracks and the French subtitle stay, the German ones go.
+	wl := media.ExpandWhitelist(strings.Split("cs,en,fr", ","))
+	plan := PlanFile(info, wl, false)
+	if len(plan.RemoveAudio) != 1 || plan.RemoveAudio[0].Lang != "ger" {
+		t.Errorf("remove_audio = %+v, want only ger", plan.RemoveAudio)
+	}
+	if len(plan.RemoveSubtitles) != 1 || plan.RemoveSubtitles[0].Lang != "German" {
+		t.Errorf("remove_subtitles = %+v, want only German", plan.RemoveSubtitles)
 	}
 }

@@ -154,3 +154,58 @@ func TestMerge(t *testing.T) {
 		}
 	}
 }
+
+func TestMatchCaseInsensitiveAndTrimmed(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, ".mediatool-clean-ignore"), "  # comment\n13 jours, 13 nuits (2025)  \n\xef\xbb\xbfbom-entry\n")
+
+	l, warnings := Load(dir, "clean", nil)
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	for _, path := range []string{
+		"/lib/Movies/13 Jours, 13 Nuits (2025)/movie.mkv",
+		"/lib/BOM-ENTRY/file.mkv",
+	} {
+		if !l.Match(path) {
+			t.Errorf("path %q must match case-insensitively", path)
+		}
+	}
+	if l.Match("/lib/Other (2025)/movie.mkv") {
+		t.Error("unrelated path must not match")
+	}
+}
+
+func TestMatchNestedIgnoreFile(t *testing.T) {
+	base := t.TempDir()
+	sub := filepath.Join(base, "Show", "Season 1")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(base, ".mediatool-ignore"), "root-skip\n")
+	write(t, filepath.Join(base, "Show", ".mediatool-clean-ignore"), "trailer\n")
+
+	l, _ := Load(base, "clean", nil)
+	if !l.Match(filepath.Join(sub, "trailer.mkv")) {
+		t.Error("nested ignore file must govern its subtree")
+	}
+	if !l.Match(filepath.Join(base, "Show", "other", "trailer.mkv")) {
+		t.Error("nested ignore file must govern deeper subdirectories")
+	}
+	if l.Match(filepath.Join(base, "Other Show", "trailer.mkv")) {
+		t.Error("nested ignore file must not leak to sibling trees")
+	}
+	if l.Match(filepath.Join(base, "Show", "root-skip.mkv")) == false {
+		t.Error("root entry must apply")
+	}
+	if l.Match(filepath.Join(base, "Show", "nested-skip.mkv")) {
+		t.Error("unrelated nested path must not match")
+	}
+
+	// a nested legacy file is honored too (without breaking the shared list)
+	write(t, filepath.Join(base, "Show", ".cleaner-ignore"), "legacy-nested\n")
+	l2, _ := Load(base, "clean", nil)
+	if !l2.Match(filepath.Join(sub, "legacy-nested.mkv")) {
+		t.Error("nested legacy ignore file must apply")
+	}
+}

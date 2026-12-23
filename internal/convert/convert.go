@@ -163,7 +163,7 @@ func Run(args []string) error {
 	fs.IntVar(&cfg.CQ, "q", 0, "CQ/CRF value (defaults: "+qualityHelp()+")")
 	fs.StringVar(&scaleArg, "r", "", "downscale to this height when the source is larger (e.g. 1080p); never upscales")
 	fs.StringVar(&audioSpec, "a", "", "audio target: copy, aac[:bitrate[:channels]] or ac3[:bitrate]; preset default when unset")
-	fs.StringVar(&langArg, "l", "", "keep only audio/subtitle tracks of these languages (comma-separated, e.g. cs,en; like clean, sole tracks stay); unset = keep all")
+	fs.StringVar(&langArg, "l", "", "keep only audio/subtitle tracks of these languages (comma-separated, ISO 639 codes and names all match; like clean, sole tracks stay); unset = keep all")
 	fs.BoolVar(&cfg.Tonemap, "tonemap", false, "tonemap HDR sources to SDR bt709 (preset default when unset)")
 	fs.StringVar(&cfg.VaapiDevice, "vaapi_device", "/dev/dri/renderD128", "VAAPI render device")
 	fs.Var(cli.Ignores{Dst: &cfg.Ignores}, "i", "comma-separated substrings to ignore (also read from the dot ignore files)")

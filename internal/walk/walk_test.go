@@ -206,3 +206,33 @@ func TestMediaSkipsUnreadableSubdir(t *testing.T) {
 		t.Errorf("got %v, want [%s]", got, okFile)
 	}
 }
+
+func TestMediaSkipsHiddenAndNoMediaDirs(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{".deleted", ".mm-trash", "normal", "marked", "root-marked"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{
+		filepath.Join(".deleted", "old.mkv"),
+		filepath.Join(".mm-trash", "backup.mkv"),
+		filepath.Join("normal", "ok.mkv"),
+		".hidden.mkv",
+		filepath.Join("marked", ".nomedia"),
+		filepath.Join("marked", "marked.mkv"),
+		filepath.Join("root-marked", ".nomedia"),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := Media(dir)
+	if err != nil {
+		t.Fatalf("Media: %v", err)
+	}
+	want := []string{filepath.Join(dir, "normal", "ok.mkv")}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -19,6 +20,13 @@ var Extensions = []string{".mkv", ".mp4", ".avi", ".mpg", ".mpeg", ".mts", ".m2t
 // the poster/fanart formats a media library carries. Animated formats
 // (.gif) stay out — a single-frame signature would misrepresent them.
 var ImageExtensions = []string{".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+// hasNoMedia reports whether dir carries a .nomedia marker file (Kodi
+// convention for excluding a folder from media scans).
+func hasNoMedia(dir string) bool {
+	info, err := os.Stat(filepath.Join(dir, ".nomedia"))
+	return err == nil && !info.IsDir()
+}
 
 // IsMedia reports whether a file extension (compared case-insensitively)
 // is a media extension the walk picks up.
@@ -45,10 +53,10 @@ func IsImage(ext string) bool {
 }
 
 // Media returns the paths of media files under dir (case-insensitive on
-// the extensions), excluding AppleDouble ._ files; .old backups never
-// match because the path must end in a media extension. The result is
-// sorted for a deterministic order. Unreadable subdirectories are logged
-// and skipped, not fatal (like find); only an unreadable root fails.
+// the extensions), excluding hidden entries and AppleDouble files; .old
+// backups never match because the path must end in a media extension. The
+// result is sorted for a deterministic order. Unreadable subdirectories are
+// logged and skipped, not fatal (like find); only an unreadable root fails.
 func Media(dir string) ([]string, error) {
 	return walkAll(dir, func(path string, _ fs.DirEntry) bool {
 		return IsMedia(filepath.Ext(path))
@@ -76,9 +84,11 @@ func OldFiles(dir string) ([]string, error) {
 }
 
 // walkAll runs filepath.WalkDir over dir with the shared error policy and
-// collects the paths the matcher accepts, sorted and with AppleDouble ._
-// files excluded; unreadable subdirectories are logged and skipped, not
-// fatal (like find), only an unreadable root fails.
+// collects the paths the matcher accepts, sorted; hidden entries (dot
+// names, including AppleDouble ._ files) and directories marked with a
+// .nomedia file are skipped (below the target root; a hidden root itself
+// is walked normally). Unreadable subdirectories are logged and skipped,
+// not fatal (like find), only an unreadable root fails.
 func walkAll(dir string, match func(path string, d fs.DirEntry) bool) ([]string, error) {
 	var paths []string
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -89,11 +99,18 @@ func walkAll(dir string, match func(path string, d fs.DirEntry) bool) ([]string,
 			slog.Warn("skipping unreadable path", "path", path, "err", err)
 			return nil
 		}
-		if d.IsDir() {
-			return nil
+		if path != dir {
+			if strings.HasPrefix(filepath.Base(path), ".") {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() && hasNoMedia(path) {
+				return filepath.SkipDir
+			}
 		}
-		base := filepath.Base(path)
-		if strings.HasPrefix(base, "._") {
+		if d.IsDir() {
 			return nil
 		}
 		if match(path, d) {

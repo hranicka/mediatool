@@ -15,45 +15,30 @@ var untagged = map[string]bool{"": true, "und": true, "unknown": true}
 
 var commentaryRe = regexp.MustCompile(`(?i)comment|director`)
 
-// langNames maps full English language names to their ISO 639-2 code.
-// Some muxers tag tracks with the word ("English", "Czech") rather than
-// the code ("eng", "cze"); normalizing lets the code-based whitelist match
-// both spellings.
-var langNames = map[string]string{
-	"arabic": "ara", "bulgarian": "bul", "chinese": "chi", "croatian": "hrv",
-	"czech": "cze", "danish": "dan", "dutch": "dut", "english": "eng",
-	"finnish": "fin", "french": "fre", "german": "ger", "greek": "gre",
-	"hebrew": "heb", "hindi": "hin", "hungarian": "hun", "indonesian": "ind",
-	"italian": "ita", "japanese": "jpn", "korean": "kor", "norwegian": "nor",
-	"polish": "pol", "portuguese": "por", "romanian": "rum", "russian": "rus",
-	"serbian": "srp", "slovak": "slo", "spanish": "spa", "swedish": "swe",
-	"thai": "tha", "turkish": "tur", "ukrainian": "ukr", "vietnamese": "vie",
-}
-
-// normalizeLang lowercases a tag and resolves a full language name to its
-// ISO 639-2 code; codes and unknown tags pass through lowercased.
-func normalizeLang(tag string) string {
+// canonicalLang lowercases a tag and resolves any known ISO 639 alias
+// (2-letter, 3-letter, bibliographic or English name) to its canonical
+// code; unknown tags pass through lowercased.
+func canonicalLang(tag string) string {
 	t := strings.ToLower(strings.TrimSpace(tag))
-	if code, ok := langNames[t]; ok {
+	if code, ok := langAliases[t]; ok {
 		return code
 	}
 	return t
 }
 
-// ExpandWhitelist expands the requested languages to their alias spellings
-// (cs -> cs/ces/cze/cz, en -> en/eng; other entries pass through normalized).
-// Full names ("czech", "english") are accepted like their codes.
+// ExpandWhitelist normalizes the requested languages to their canonical
+// codes without duplicates. Any ISO 639 alias spelling (2/3-letter,
+// bibliographic, full English name) resolves to the same canonical code.
 func ExpandWhitelist(langs []string) []string {
 	var out []string
+	seen := map[string]bool{}
 	for _, l := range langs {
-		switch normalizeLang(l) {
-		case "cs", "ces", "cze", "cz":
-			out = append(out, "cs", "ces", "cze", "cz")
-		case "en", "eng":
-			out = append(out, "en", "eng")
-		default:
-			out = append(out, normalizeLang(l))
+		code := canonicalLang(l)
+		if code == "" || seen[code] {
+			continue
 		}
+		seen[code] = true
+		out = append(out, code)
 	}
 	return out
 }
@@ -69,16 +54,16 @@ func reservedLocal(tag string) bool {
 }
 
 // LangKept reports whether a stream's language tag passes the whitelist
-// (case-insensitive on both sides, full names resolved to codes;
+// (all ISO 639 alias spellings and full English names compare equal;
 // missing/und/unknown tags and reserved local-use codes always count as
 // kept).
 func LangKept(tag string, whitelist []string) bool {
-	tag = normalizeLang(tag)
+	tag = canonicalLang(tag)
 	if untagged[tag] || reservedLocal(tag) {
 		return true
 	}
 	for _, w := range whitelist {
-		if tag == normalizeLang(w) {
+		if tag == canonicalLang(w) {
 			return true
 		}
 	}
@@ -86,16 +71,16 @@ func LangKept(tag string, whitelist []string) bool {
 }
 
 // LangMatches reports whether a stream's language tag equals one of the
-// requested languages (full names and alias spellings accepted). Unlike
-// LangKept it does not treat missing/und tags as a match, so callers can
-// distinguish an explicit language tag from a fallback.
+// requested languages (ISO 639 aliases and full English names accepted).
+// Unlike LangKept it does not treat missing/und tags as a match, so callers
+// can distinguish an explicit language tag from a fallback.
 func LangMatches(tag string, langs []string) bool {
-	tag = normalizeLang(tag)
+	tag = canonicalLang(tag)
 	if tag == "" || untagged[tag] {
 		return false
 	}
 	for _, l := range langs {
-		if tag == normalizeLang(l) {
+		if tag == canonicalLang(l) {
 			return true
 		}
 	}

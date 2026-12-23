@@ -8,16 +8,16 @@ import (
 )
 
 func TestExpandWhitelist(t *testing.T) {
-	got := ExpandWhitelist([]string{"CS", "en", "ger"})
-	want := []string{"cs", "ces", "cze", "cz", "en", "eng", "ger"}
+	got := ExpandWhitelist([]string{"CS", "en", "ger", "French", "fre", "fra"})
+	want := []string{"cs", "en", "de", "fr"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 
-	// full names expand like their codes
-	got = ExpandWhitelist([]string{"Czech", "English"})
-	if !reflect.DeepEqual(got, want[:6]) {
-		t.Errorf("full names: got %v, want %v", got, want[:6])
+	// full names and every ISO alias spelling collapse to the same code
+	got = ExpandWhitelist([]string{"Czech", "cze", "ces", "cz", "English", "eng"})
+	if !reflect.DeepEqual(got, []string{"cs", "en"}) {
+		t.Errorf("aliases: got %v", got)
 	}
 }
 
@@ -35,6 +35,23 @@ func TestLangKept(t *testing.T) {
 	for _, tag := range dropped {
 		if LangKept(tag, wl) {
 			t.Errorf("tag %q should be dropped", tag)
+		}
+	}
+}
+
+func TestLangKeptGenericAliases(t *testing.T) {
+	wl := ExpandWhitelist([]string{"cs", "en", "fr", "de", "ja"})
+	kept := []string{"fr", "FR", "fra", "fre", "French", "french", "de", "deu", "ger", "German",
+		"ja", "jpn", "Japanese", "cs", "cze", "cz", "en", "eng"}
+	for _, tag := range kept {
+		if !LangKept(tag, wl) {
+			t.Errorf("tag %q should be kept by %v", tag, wl)
+		}
+	}
+	dropped := []string{"es", "spa", "Spanish", "it", "ita", "Italian", "da", "dan", "Danish"}
+	for _, tag := range dropped {
+		if LangKept(tag, wl) {
+			t.Errorf("tag %q should be dropped by %v", tag, wl)
 		}
 	}
 }
@@ -94,6 +111,12 @@ func TestLangMatches(t *testing.T) {
 	for _, tag := range []string{"cs", "CES", "cze", "cz", "Czech", "czech"} {
 		if !LangMatches(tag, wl) {
 			t.Errorf("tag %q must match the Czech aliases", tag)
+		}
+	}
+	wlFr := ExpandWhitelist([]string{"fr"})
+	for _, tag := range []string{"fr", "fra", "fre", "French"} {
+		if !LangMatches(tag, wlFr) {
+			t.Errorf("tag %q must match the French aliases", tag)
 		}
 	}
 	for _, tag := range []string{"", "und", "unknown", "en", "eng", "English", "ger"} {
