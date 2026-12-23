@@ -12,6 +12,7 @@ import (
 
 	"github.com/hranicka/mediatool/internal/encoders"
 	"github.com/hranicka/mediatool/internal/ignore"
+	"github.com/hranicka/mediatool/internal/media"
 	"github.com/hranicka/mediatool/internal/probe"
 	"github.com/hranicka/mediatool/internal/run"
 	"github.com/hranicka/mediatool/internal/ui"
@@ -995,5 +996,46 @@ func stripANSI(s string) string {
 			return s
 		}
 		s = s[:start] + s[start+end+1:]
+	}
+}
+
+func TestConvertLanguageCleanupKeepsOneAudio(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "movie.mkv")
+	writeFile(t, src, 1_000_000)
+
+	srcJSON := `{"streams":[` +
+		`{"index":0,"codec_name":"h264","codec_type":"video","pix_fmt":"yuv420p","width":1920,"height":1080,"bit_rate":"8000000","disposition":{"attached_pic":0},"color_primaries":"unknown","color_transfer":"unknown","color_space":"unknown"},` +
+		`{"index":1,"codec_name":"ac3","codec_type":"audio","channels":2,"bit_rate":"192000","disposition":{"attached_pic":0,"default":0},"tags":{"language":"ger"}},` +
+		`{"index":2,"codec_name":"truehd","codec_type":"audio","channels":6,"bit_rate":"3000000","disposition":{"attached_pic":0,"default":1},"tags":{"language":"fre"}}` +
+		`],"format":{"duration":"600.0","size":"1000000","bit_rate":"8000000"}}`
+	tmpJSON := `{"streams":[` +
+		`{"index":0,"codec_name":"hevc","codec_type":"video","pix_fmt":"yuv420p","width":1920,"height":1080,"bit_rate":"800000","disposition":{"attached_pic":0}},` +
+		`{"index":1,"codec_name":"truehd","codec_type":"audio","channels":6,"bit_rate":"3000000","disposition":{"attached_pic":0,"default":1},"tags":{"language":"fre"}}` +
+		`],"format":{"duration":"600.0","size":"1","bit_rate":"1"}}`
+
+	ff := &fakeFF{probeFor: func(p string) (string, bool) {
+		if strings.HasSuffix(filepath.Base(p), ".tmp") {
+			return tmpJSON, true
+		}
+		return srcJSON, true
+	}, encSize: 500_000}
+	out := &bytes.Buffer{}
+	tl := newTestTool(t, dir, ff, &Config{Dir: dir, Mode: encoders.ModeMovie, CQ: 26}, out)
+	tl.whitelist = media.ExpandWhitelist([]string{"cs", "en"})
+	tl.processFile(1, 1, src)
+
+	if tl.converted != 1 || tl.failed != 0 {
+		t.Fatalf("counters: %+v out=%s", tl, out.String())
+	}
+	args := firstEncode(t, ff)
+	if !hasPair(args, "-map", "-0:a:0") {
+		t.Errorf("non-preferred foreign track must be dropped: %v", args)
+	}
+	if hasPair(args, "-map", "-0:a:1") {
+		t.Errorf("kept audio track must not be dropped: %v", args)
+	}
+	if !strings.Contains(out.String(), "only kept audio track") {
+		t.Errorf("preferred-track notice missing: %s", out.String())
 	}
 }

@@ -206,7 +206,7 @@ func (t *tool) okEntry(path string, info *probe.Info, ignored [3]bool) jsonFile 
 		Status:  "ok",
 		Convert: convertVerdictFor(info, path, t.opts, t.whitelist, ignored[0], nil),
 		Clean:   cleanVerdictFor(info, path, t.whitelist, ignored[1]),
-		Ac3:     ac3VerdictFor(info, ignored[2]),
+		Ac3:     ac3VerdictFor(info, t.whitelist, ignored[2]),
 	}
 	if st, err := os.Stat(path); err == nil {
 		f.SizeBytes = st.Size()
@@ -513,15 +513,31 @@ func mapCleanRefs(refs []clean.TrackRef) []TrackRef {
 }
 
 // ac3VerdictFor computes the ac3 verdict for one probed file from
-// ac3.PlanCompat with the ac3 command's default 448 kbps threshold.
-func ac3VerdictFor(info *probe.Info, ignored bool) ac3Verdict {
+// ac3.PlanCompatKept with the ac3 command's default 448 kbps threshold,
+// restricted to the audio tracks that clean.PlanTracks keeps under the same
+// whitelist (an empty whitelist means no filtering).
+func ac3VerdictFor(info *probe.Info, whitelist []string, ignored bool) ac3Verdict {
 	v := ac3Verdict{Tracks: []TrackRef{}}
 	if ignored {
 		v.Status = "ignored"
 		v.ReasonCode = "ignored"
 		return v
 	}
-	plans := ac3.PlanCompat(info, ac3MinBitrate)
+	var keep map[int]bool
+	if len(whitelist) > 0 {
+		tp := clean.PlanTracks(info, whitelist, false)
+		removed := make(map[int]bool, len(tp.RemoveAudio))
+		for _, o := range tp.RemoveAudio {
+			removed[o] = true
+		}
+		keep = map[int]bool{}
+		for _, ta := range info.ByType()[probe.TypeAudio] {
+			if !removed[ta.Ordinal] {
+				keep[ta.Ordinal] = true
+			}
+		}
+	}
+	plans := ac3.PlanCompatKept(info, ac3MinBitrate, keep)
 	if len(plans) == 0 {
 		v.Status = "none"
 		v.ReasonCode = "ok"

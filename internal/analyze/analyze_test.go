@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hranicka/mediatool/internal/clean"
 	"github.com/hranicka/mediatool/internal/encoders"
 	"github.com/hranicka/mediatool/internal/media"
 	"github.com/hranicka/mediatool/internal/probe"
@@ -23,6 +24,12 @@ func coverStream(codec string) probe.Stream {
 
 func audioStream(codec, lang, bitrate string, channels int) probe.Stream {
 	return probe.Stream{CodecName: codec, CodecType: probe.TypeAudio, BitRate: bitrate, Channels: channels, Tags: probe.Tags{Language: lang}}
+}
+
+func audioStreamWithDefault(codec, lang, bitrate string, channels, defaultFlag int) probe.Stream {
+	s := audioStream(codec, lang, bitrate, channels)
+	s.Disposition.Default = defaultFlag
+	return s
 }
 
 func subtitleStream(codec, lang string) probe.Stream {
@@ -258,6 +265,37 @@ func TestAnalyzeCleanVerdicts(t *testing.T) {
 			t.Fatalf("cover-only verdict = %s/%s", coverOnly.Status, coverOnly.ReasonCode)
 		}
 	})
+	t.Run("multiple foreign audio keeps preferred and reports it", func(t *testing.T) {
+		info := synthInfo(
+			videoStream("h264"),
+			audioStreamWithDefault("truehd", "fre", "", 6, 1),
+			audioStreamWithDefault("eac3", "fre", "768000", 2, 0),
+		)
+		v := cleanVerdictFor(info, "/lib/movie.mkv", defaultWhitelist(), false)
+		if v.Status != "available" || v.ReasonCode != "cleanable" {
+			t.Fatalf("verdict = %s/%s", v.Status, v.ReasonCode)
+		}
+		if len(v.RemoveAudio) != 1 || v.RemoveAudio[0] != (TrackRef{Ordinal: 1, Lang: "fre", Codec: "eac3"}) {
+			t.Errorf("remove_audio = %+v, want only eac3", v.RemoveAudio)
+		}
+		if len(v.SoleKept) != 1 || v.SoleKept[0] != (TrackRef{Ordinal: 0, Lang: "fre", Codec: "truehd"}) {
+			t.Errorf("sole_kept = %+v, want kept truehd", v.SoleKept)
+		}
+		if len(v.Lines) != 1 || !strings.Contains(v.Lines[0], "remove audio #1") {
+			t.Errorf("lines = %v, want only the removal", v.Lines)
+		}
+	})
+	t.Run("multiple foreign audio purge removes all", func(t *testing.T) {
+		info := synthInfo(
+			videoStream("h264"),
+			audioStreamWithDefault("truehd", "fre", "", 6, 1),
+			audioStreamWithDefault("eac3", "fre", "768000", 2, 0),
+		)
+		plan := clean.PlanTracks(info, defaultWhitelist(), true)
+		if len(plan.RemoveAudio) != 2 || plan.KeptAudio != 0 || len(plan.SoleKept) != 0 {
+			t.Errorf("purge plan = %+v", plan)
+		}
+	})
 	t.Run("ignored", func(t *testing.T) {
 		v := cleanVerdictFor(library, "/lib/movie.mkv", defaultWhitelist(), true)
 		if v.Status != "ignored" || v.ReasonCode != "ignored" {
@@ -272,7 +310,7 @@ func TestAnalyzeCleanVerdicts(t *testing.T) {
 func TestAnalyzeAc3Verdicts(t *testing.T) {
 	t.Run("missing ac3", func(t *testing.T) {
 		info := synthInfo(videoStream("h264"), audioStream("dts", "eng", "1536000", 6))
-		v := ac3VerdictFor(info, false)
+		v := ac3VerdictFor(info, defaultWhitelist(), false)
 		if v.Status != "available" || v.ReasonCode != "missing_ac3" {
 			t.Fatalf("verdict = %s/%s", v.Status, v.ReasonCode)
 		}
@@ -286,7 +324,7 @@ func TestAnalyzeAc3Verdicts(t *testing.T) {
 			audioStream("dts", "eng", "1536000", 6),
 			audioStream("ac3", "eng", "640000", 6),
 		)
-		v := ac3VerdictFor(info, false)
+		v := ac3VerdictFor(info, defaultWhitelist(), false)
 		if v.Status != "none" || v.ReasonCode != "ok" {
 			t.Fatalf("verdict = %s/%s", v.Status, v.ReasonCode)
 		}
@@ -300,21 +338,76 @@ func TestAnalyzeAc3Verdicts(t *testing.T) {
 			audioStream("dts", "eng", "1536000", 6),
 			audioStream("ac3", "eng", "192000", 2),
 		)
-		v := ac3VerdictFor(info, false)
+		v := ac3VerdictFor(info, defaultWhitelist(), false)
 		if v.Status != "available" || v.ReasonCode != "missing_ac3" {
 			t.Fatalf("verdict = %s/%s", v.Status, v.ReasonCode)
 		}
 	})
 	t.Run("eac3 never converted", func(t *testing.T) {
 		info := synthInfo(videoStream("h264"), audioStream("eac3", "ger", "768000", 6))
-		v := ac3VerdictFor(info, false)
+		v := ac3VerdictFor(info, defaultWhitelist(), false)
 		if v.Status != "none" || v.ReasonCode != "ok" {
 			t.Fatalf("verdict = %s/%s", v.Status, v.ReasonCode)
 		}
 	})
+	t.Run("only tracks clean keeps are considered", func(t *testing.T) {
+		// TrueHD fre is preferred and kept; E-AC3 fre is removed by clean.
+		info := synthInfo(
+			videoStream("h264"),
+			audioStreamWithDefault("truehd", "fre", "", 6, 1),
+			audioStreamWithDefault("eac3", "fre", "768000", 2, 0),
+		)
+		cleanV := cleanVerdictFor(info, "/lib/movie.mkv", defaultWhitelist(), false)
+		if len(cleanV.RemoveAudio) != 1 || cleanV.RemoveAudio[0].Codec != "eac3" ||
+			len(cleanV.SoleKept) != 1 || cleanV.SoleKept[0].Codec != "truehd" {
+			t.Errorf("clean verdict = %+v", cleanV)
+		}
+		v := ac3VerdictFor(info, defaultWhitelist(), false)
+		if v.Status != "available" || v.ReasonCode != "missing_ac3" {
+			t.Fatalf("verdict = %s/%s", v.Status, v.ReasonCode)
+		}
+		if len(v.Tracks) != 1 || v.Tracks[0] != (TrackRef{Ordinal: 0, Lang: "fre", Codec: "truehd"}) {
+			t.Errorf("tracks = %+v, want kept truehd only", v.Tracks)
+		}
+	})
+	t.Run("whitelisted tracks keep strict ac3 rule", func(t *testing.T) {
+		// Both tracks are whitelisted (cs,en,fr): clean removes nothing, but
+		// E-AC3 still neither validates nor replaces an AC3 track.
+		info := synthInfo(
+			videoStream("h264"),
+			audioStreamWithDefault("truehd", "fre", "", 6, 1),
+			audioStreamWithDefault("eac3", "fre", "768000", 2, 0),
+		)
+		wl := media.ExpandWhitelist([]string{"cs", "en", "fr"})
+		if cleanV := cleanVerdictFor(info, "/lib/movie.mkv", wl, false); cleanV.Status != "none" {
+			t.Errorf("clean verdict under cs,en,fr = %+v, want none", cleanV)
+		}
+		v := ac3VerdictFor(info, wl, false)
+		if v.Status != "available" || v.ReasonCode != "missing_ac3" {
+			t.Fatalf("verdict = %s/%s", v.Status, v.ReasonCode)
+		}
+		if len(v.Tracks) != 1 || v.Tracks[0] != (TrackRef{Ordinal: 0, Lang: "fre", Codec: "truehd"}) {
+			t.Errorf("tracks = %+v, want truehd despite eac3 companion", v.Tracks)
+		}
+	})
+	t.Run("empty whitelist means no filtering", func(t *testing.T) {
+		info := synthInfo(
+			videoStream("h264"),
+			audioStream("ac3", "ces", "", 6),
+			audioStream("dts", "ger", "1536000", 6),
+		)
+		filtered := ac3VerdictFor(info, defaultWhitelist(), false)
+		if len(filtered.Tracks) != 0 || filtered.Status != "none" {
+			t.Errorf("filtered verdict = %+v, want none (ger removed by clean)", filtered)
+		}
+		unfiltered := ac3VerdictFor(info, nil, false)
+		if unfiltered.Status != "available" || len(unfiltered.Tracks) != 1 || unfiltered.Tracks[0] != (TrackRef{Ordinal: 1, Lang: "ger", Codec: "dts"}) {
+			t.Errorf("unfiltered verdict = %+v, want ger dts", unfiltered)
+		}
+	})
 	t.Run("ignored", func(t *testing.T) {
 		info := synthInfo(videoStream("h264"), audioStream("dts", "eng", "1536000", 6))
-		v := ac3VerdictFor(info, true)
+		v := ac3VerdictFor(info, defaultWhitelist(), true)
 		if v.Status != "ignored" || v.ReasonCode != "ignored" {
 			t.Fatalf("verdict = %s/%s", v.Status, v.ReasonCode)
 		}
@@ -331,6 +424,7 @@ func TestAnalyzeJSONShape(t *testing.T) {
 		coverStream("mjpeg"),
 		audioStream("ac3", "ces", "", 6),
 		audioStream("dts", "ger", "1536000", 6),
+		audioStream("truehd", "eng", "", 6),
 	)
 	opts := movieOpts()
 	ok := jsonFile{
@@ -340,7 +434,7 @@ func TestAnalyzeJSONShape(t *testing.T) {
 		DurationSeconds: 45.6,
 		Convert:         convertVerdictFor(info, "/lib/movie.mkv", opts, defaultWhitelist(), false, nil),
 		Clean:           cleanVerdictFor(info, "/lib/movie.mkv", defaultWhitelist(), false),
-		Ac3:             ac3VerdictFor(info, false),
+		Ac3:             ac3VerdictFor(info, defaultWhitelist(), false),
 		OldBackup:       false,
 	}
 	ignored := jsonFile{
@@ -348,7 +442,7 @@ func TestAnalyzeJSONShape(t *testing.T) {
 		Status:  "ok",
 		Convert: convertVerdictFor(info, "/lib/ignored.mkv", opts, defaultWhitelist(), true, nil),
 		Clean:   cleanVerdictFor(info, "/lib/ignored.mkv", defaultWhitelist(), true),
-		Ac3:     ac3VerdictFor(info, true),
+		Ac3:     ac3VerdictFor(info, defaultWhitelist(), true),
 	}
 	failed := jsonFile{
 		Path:    "/lib/broken.mkv",

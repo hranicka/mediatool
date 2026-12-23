@@ -27,6 +27,7 @@ type Tags struct {
 
 type Disposition struct {
 	AttachedPic int `json:"attached_pic"`
+	Default     int `json:"default"`
 }
 
 // SideData is one entry of a stream's side_data_list; only the type is

@@ -64,6 +64,11 @@ func audioJSON(codec, lang, title, br string, ch int) string {
 	return "{" + strings.Join(parts, ",") + "}"
 }
 
+func audioDefaultJSON(codec, lang, br string, ch, defaultFlag int) string {
+	return fmt.Sprintf(`{"index":0,"codec_name":"%s","codec_type":"audio","channels":%d,"bit_rate":"%s","disposition":{"default":%d},"tags":{"language":"%s"}}`,
+		codec, ch, br, defaultFlag, lang)
+}
+
 func videoJSON() string {
 	return `{"index":0,"codec_name":"h264","codec_type":"video","disposition":{"attached_pic":0}}`
 }
@@ -373,5 +378,179 @@ func TestPlanCompat(t *testing.T) {
 
 	if total, ac3Count := CountTracks(info); total != 7 || ac3Count != 3 {
 		t.Errorf("CountTracks = %d/%d, want 7/3", total, ac3Count)
+	}
+}
+
+func TestPlanCompatKept(t *testing.T) {
+	// video stream shifts stream indexes; audio ordinals are 0..4:
+	// 0 ac3 en (valid), 1 truehd en, 2 dts cs, 3 ac3 de (valid), 4 flac de.
+	info := &probe.Info{Streams: []probe.Stream{
+		{CodecName: "h264", CodecType: "video"},
+		{CodecName: "ac3", CodecType: "audio", BitRate: "640000", Channels: 6, Tags: probe.Tags{Language: "en"}},
+		{CodecName: "truehd", CodecType: "audio", Channels: 6, Tags: probe.Tags{Language: "en"}},
+		{CodecName: "dts", CodecType: "audio", Channels: 6, Tags: probe.Tags{Language: "cs"}},
+		{CodecName: "ac3", CodecType: "audio", BitRate: "640000", Channels: 6, Tags: probe.Tags{Language: "de"}},
+		{CodecName: "flac", CodecType: "audio", Channels: 2, Tags: probe.Tags{Language: "de"}},
+	}}
+
+	if got := PlanCompatKept(info, 448000, nil); len(got) != 1 || got[0] != (PlanEntry{Ordinal: 2, Lang: "cs", Codec: "dts"}) {
+		t.Errorf("nil keep = %+v, want only cs dts", got)
+	}
+	// removed AC3 ordinal 0 must not validate kept en TrueHD; the kept de AC3
+	// still validates de FLAC.
+	keepOne := map[int]bool{1: true, 3: true, 4: true}
+	if got := PlanCompatKept(info, 448000, keepOne); len(got) != 1 || got[0] != (PlanEntry{Ordinal: 1, Lang: "en", Codec: "truehd"}) {
+		t.Errorf("keepOne = %+v, want only en truehd", got)
+	}
+	// removing the de AC3 too leaves the kept de FLAC uncovered as well.
+	keepTwo := map[int]bool{1: true, 4: true}
+	got := PlanCompatKept(info, 448000, keepTwo)
+	want := []PlanEntry{
+		{Ordinal: 4, Lang: "de", Codec: "flac"},
+		{Ordinal: 1, Lang: "en", Codec: "truehd"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("keepTwo = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("keepTwo[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	if got := PlanCompatKept(info, 448000, map[int]bool{0: true, 1: true}); len(got) != 0 {
+		t.Errorf("kept AC3 validates its language: %+v", got)
+	}
+	if got := PlanCompatKept(info, 448000, map[int]bool{}); len(got) != 0 {
+		t.Errorf("empty keep must yield no tracks: %+v", got)
+	}
+}
+
+func TestAC3KeepWhitelistSkipsRemovedForeign(t *testing.T) {
+	// cs AC3 is valid and ger TrueHD is outside a cs,en clean whitelist.
+	mixed := fmt.Sprintf(`{"streams":[%s,%s,%s],"format":{"duration":"600.0","size":"1000000","bit_rate":"8000000"}}`,
+		videoJSON(),
+		audioJSON("ac3", "ces", "", "640000", 6),
+		audioJSON("truehd", "ger", "", "", 6))
+
+	t.Run("filtered out by whitelist", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "movie.mkv")
+		writeFile(t, src, 1_000_000)
+		ff := &fakeFF{probeFor: func(string) (string, bool) { return mixed, true }}
+		out := &bytes.Buffer{}
+		tl := newTestTool(t, dir, ff, &Config{Target: dir, MinBR: 448000, KeepLangs: "cs,en"}, out)
+		tl.processFile(1, 1, src)
+
+		if tl.untouched != 1 || len(ff.encodeLog) != 0 || !strings.Contains(out.String(), "OK (nothing to convert)") {
+			t.Errorf("removed foreign TrueHD must not get AC3: %+v out=%s", tl, out.String())
+		}
+	})
+
+	t.Run("unfiltered keeps all tracks", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "movie.mkv")
+		writeFile(t, src, 1_000_000)
+		ff := &fakeFF{probeFor: func(src string) (string, bool) {
+			if strings.HasSuffix(filepath.Base(src), ".tmp") {
+				return remuxJSON(3, 2), true
+			}
+			return mixed, true
+		}, encSize: 1}
+		tl := newTestTool(t, dir, ff, &Config{Target: dir, MinBR: 448000}, &bytes.Buffer{})
+		tl.processFile(1, 1, src)
+
+		if tl.converted != 1 || len(ff.encodeLog) != 1 {
+			t.Fatalf("without -w TrueHD must convert: %+v", tl)
+		}
+		args := ff.encodeLog[0]
+		if !hasPair(args, "-map", "0:a:1") || !hasPair(args, "-c:a:2", "ac3") || !hasPair(args, "-b:a:2", "640k") {
+			t.Errorf("truehd append args wrong: %v", args)
+		}
+	})
+
+	t.Run("whitelisted foreign track is kept", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "movie.mkv")
+		writeFile(t, src, 1_000_000)
+		kept := fmt.Sprintf(`{"streams":[%s,%s],"format":{"duration":"600.0","size":"1000000","bit_rate":"8000000"}}`,
+			videoJSON(), audioJSON("truehd", "eng", "", "", 6))
+		ff := &fakeFF{probeFor: func(src string) (string, bool) {
+			if strings.HasSuffix(filepath.Base(src), ".tmp") {
+				return remuxJSON(2, 1), true
+			}
+			return kept, true
+		}, encSize: 1}
+		tl := newTestTool(t, dir, ff, &Config{Target: dir, MinBR: 448000, KeepLangs: "cs,en"}, &bytes.Buffer{})
+		tl.processFile(1, 1, src)
+
+		if tl.converted != 1 || len(ff.encodeLog) != 1 {
+			t.Fatalf("whitelisted TrueHD must convert: %+v", tl)
+		}
+		args := ff.encodeLog[0]
+		if !hasPair(args, "-map", "0:a:0") || !hasPair(args, "-c:a:1", "ac3") {
+			t.Errorf("whitelisted truehd append args wrong: %v", args)
+		}
+	})
+}
+
+func TestAC3KeepWhitelistMixedTracks(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "movie.mkv")
+	writeFile(t, src, 1_000_000)
+
+	// audio ordinals: 0 ac3 ces (kept/valid), 1 truehd ger (removed),
+	// 2 truehd eng (kept, needs AC3).
+	srcJSON := fmt.Sprintf(`{"streams":[%s,%s,%s,%s],"format":{"duration":"600.0","size":"1000000","bit_rate":"8000000"}}`,
+		videoJSON(),
+		audioJSON("ac3", "ces", "", "640000", 6),
+		audioJSON("truehd", "ger", "", "", 6),
+		audioJSON("truehd", "eng", "", "", 6))
+	ff := &fakeFF{probeFor: func(src string) (string, bool) {
+		if strings.HasSuffix(filepath.Base(src), ".tmp") {
+			return remuxJSON(4, 2), true
+		}
+		return srcJSON, true
+	}, encSize: 1}
+	tl := newTestTool(t, dir, ff, &Config{Target: dir, MinBR: 448000, KeepLangs: "cs,en"}, &bytes.Buffer{})
+	tl.processFile(1, 1, src)
+
+	if tl.converted != 1 || len(ff.encodeLog) != 1 {
+		t.Fatalf("mixed tracks must convert kept TrueHD: %+v", tl)
+	}
+	args := ff.encodeLog[0]
+	if !hasPair(args, "-map", "0:a:2") || !hasPair(args, "-c:a:3", "ac3") || !hasPair(args, "-b:a:3", "640k") {
+		t.Errorf("kept truehd append args wrong: %v", args)
+	}
+	if hasPair(args, "-map", "0:a:1") {
+		t.Errorf("removed truehd must not be mapped: %v", args)
+	}
+}
+
+func TestAC3KeepWhitelistRemovedAC3DoesNotValidate(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "movie.mkv")
+	writeFile(t, src, 1_000_000)
+
+	// Both tracks are foreign (eng). clean keeps the default-disposition
+	// TrueHD and removes the AC3; that removed AC3 must not validate eng.
+	srcJSON := fmt.Sprintf(`{"streams":[%s,%s,%s],"format":{"duration":"600.0","size":"1000000","bit_rate":"8000000"}}`,
+		videoJSON(),
+		audioDefaultJSON("ac3", "eng", "640000", 6, 0),
+		audioDefaultJSON("truehd", "eng", "3000000", 6, 1))
+	ff := &fakeFF{probeFor: func(src string) (string, bool) {
+		if strings.HasSuffix(filepath.Base(src), ".tmp") {
+			return remuxJSON(3, 2), true
+		}
+		return srcJSON, true
+	}, encSize: 1}
+	tl := newTestTool(t, dir, ff, &Config{Target: dir, MinBR: 448000, KeepLangs: "cs"}, &bytes.Buffer{})
+	tl.processFile(1, 1, src)
+
+	if tl.converted != 1 || len(ff.encodeLog) != 1 {
+		t.Fatalf("kept TrueHD must convert when its AC3 sibling is removed: %+v", tl)
+	}
+	args := ff.encodeLog[0]
+	if !hasPair(args, "-map", "0:a:1") || !hasPair(args, "-c:a:2", "ac3") {
+		t.Errorf("kept truehd append args wrong: %v", args)
 	}
 }

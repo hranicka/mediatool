@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.3.0
+
+- **`clean` / `convert -l` keep one audio track when no whitelisted audio
+  exists** — if at least one audio track matches the whitelist, every
+  non-whitelisted audio track is still removed; when none does and `-e` is
+  not passed, exactly one audio track survives. A single track keeps the
+  existing sole-track notice, while several tracks keep the preferred one
+  (ffprobe default disposition flag, then more channels, then higher
+  bitrate, then lowest ordinal) and remove the rest; ffprobe's
+  `disposition.default` flag is now parsed. `-e` remains the explicit way to
+  purge the last non-whitelisted audio (and sole subtitle) track. Subtitle
+  handling is unchanged, and `analyze`'s clean verdict reports the kept
+  track under `sole_kept` with only removed tracks in `remove_audio`.
+- **Whitelist-coherent AC3 planning** — `ac3` gains `-w cs,en` to plan AC3
+  compatibility tracks only for audio tracks `clean` keeps under the same
+  whitelist (pass the same languages to `clean -l` and `ac3 -w`), and the
+  shared `PlanCompatKept` planner only lets kept tracks validate or request
+  AC3, so a removed AC3 no longer masks a kept TrueHD/FLAC/DTS track.
+  `convert`'s `ac3` audio target shares the filtered planner and `analyze`'s
+  AC3 verdict is computed from tracks surviving clean under `-l` (an empty
+  whitelist means no filtering). The strict compatibility rule is documented
+  explicitly: only an existing same-language AC3 track (non-commentary,
+  bitrate at/above `-b`, or unknown bitrate with 6+ channels) validates a
+  language; E-AC3 is never converted and never validates one.
+
 ## 2.2.1
 
 - **`clean` / `convert -l` / `analyze -l` generic language aliases** — the

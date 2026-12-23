@@ -608,9 +608,15 @@ func (t *tool) processFile(i, n int, path string) {
 
 	audioArgs, appended := t.audioPlan(info, keptAudio)
 
-	// stream gate: verify the planned audio/subtitle/AC3 counts survived
-	_, srcAc3 := ac3.CountTracks(info)
-	gate := streamGate{ac3: srcAc3 + appended}
+	// stream gate: verify the planned audio/subtitle/AC3 counts survived.
+	// AC3 tracks dropped by cleanup must not be expected in the output.
+	keptAc3 := 0
+	for _, ta := range keptAudio {
+		if ta.Stream.CodecName == "ac3" {
+			keptAc3++
+		}
+	}
+	gate := streamGate{ac3: keptAc3 + appended}
 	switch {
 	case len(t.whitelist) > 0:
 		gate.check = true
@@ -618,7 +624,7 @@ func (t *tool) processFile(i, n int, path string) {
 		gate.subs = keptSubs
 	case appended > 0:
 		gate.check = true
-		gate.audio = countStreamsOfType(info, probe.TypeAudio) + appended
+		gate.audio = len(keptAudio) + appended
 		gate.subs = -1
 	}
 
@@ -838,16 +844,11 @@ func (t *tool) audioPlan(info *probe.Info, keptAudio []probe.Typed) (args []stri
 		return args, 0
 	default: // ac3
 		args = []string{"-c:a", "copy"}
-		keptOrdinals := map[int]bool{}
+		keptOrdinals := make(map[int]bool, len(keptAudio))
 		for _, ta := range keptAudio {
 			keptOrdinals[ta.Ordinal] = true
 		}
-		var plans []ac3.PlanEntry
-		for _, p := range ac3.PlanCompat(info, ac3MinBR) {
-			if keptOrdinals[p.Ordinal] {
-				plans = append(plans, p)
-			}
-		}
+		plans := ac3.PlanCompatKept(info, ac3MinBR, keptOrdinals)
 		for i, p := range plans {
 			out := len(keptAudio) + i
 			args = append(args, "-map", fmt.Sprintf("0:a:%d", p.Ordinal),

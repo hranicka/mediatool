@@ -37,8 +37,9 @@ Run `mediatool <command> -h` for the full flag list of each command.
 ```
 mediatool convert [-p movie|tv|tablet|camera|lowq|chromecast]
                   [-c hevc|av1] [-e auto|nvenc|qsv|vaapi|sw] [-q cq] [-r height]
-                  [-a copy|aac[:bitrate[:channels]]|ac3[:bitrate]] [-tonemap]
-                  [-vaapi_device dev] [-i list] [-f] [-n] [-json] <dir|file>
+                  [-a copy|aac[:bitrate[:channels]]|ac3[:bitrate]] [-l cs,en]
+                  [-tonemap] [-vaapi_device dev] [-i list] [-f] [-n] [-json]
+                  <dir|file>
 ```
 
 Presets bundle the common workflows; every preset value is overridable by
@@ -77,13 +78,19 @@ multipass to spend bits better on motion and grain.
 - **Audio target** (`-a`): `copy` keeps all audio as-is; `aac[:bitrate[:channels]]`
   transcodes non-AAC tracks (existing AAC tracks are copied; `-a aac:192k:2`
   = 192 kbps stereo); `ac3[:bitrate]` appends AC3 compatibility tracks by
-  the `ac3` command's rules, in the same encode pass.
+  the `ac3` command's rules, in the same encode pass (only for audio tracks
+  surviving `-l` cleanup; E-AC3 never validates or gets converted).
 - **Track cleanup** (`-l cs,en`): audio and subtitle tracks outside the
   language whitelist are dropped during the encode, by the `clean`
   command's rules (ISO 639 alias expansion, untagged and reserved
-  `qaa`–`qtz` tracks always stay, sole tracks are never removed). The plan lines list
-  every removal; a stream-count gate verifies the output. E.g. the classic
-  one-shot library sweep: `mediatool convert -q 22 -l cs,en <dir>`.
+  `qaa`–`qtz` tracks always stay). Cleanup never removes the last audio
+  track: when no audio track matches the whitelist, one track always stays
+  (a single track as the sole track; with several, the preferred track by
+  default disposition flag, more channels, higher bitrate, then lowest
+  ordinal). A single non-whitelisted subtitle stays; several are all
+  removed. The plan lines list every removal (kept sole/preferred tracks
+  surface as notices); a stream-count gate verifies the output. E.g. the
+  classic one-shot library sweep: `mediatool convert -q 22 -l cs,en <dir>`.
 - **Deinterlace is automatic**: sources flagged interlaced (field order
   tt/tb/bt/bb) are yadif-deinterlaced before scaling, on every backend.
 - `-r 1080p` downscales only (never upscales), aspect ratio preserved.
@@ -124,8 +131,16 @@ bibliographic variant and full English names — `fr`, `fra`, `fre`,
 `French` all count as the same language; `cz` is accepted as Czech).
 Missing/und/unknown tags and the reserved
 local-use codes `qaa`–`qtz` (broadcast "original audio") always count as
-kept. A stream is kept when it is the only track of its type unless `-e`
-(flagged with a notice). Cover-art video streams are always removed. Pure
+kept. When at least one audio track matches the whitelist, every
+non-whitelisted audio track is removed. When none matches, clean keeps
+exactly one audio track unless `-e`: a single track survives as the sole
+audio track, while several tracks keep the preferred one (ffprobe default
+disposition flag first, then more channels, then higher bitrate, then
+lowest ordinal) and remove the rest. The kept audio track is flagged with
+a notice and reported under `sole_kept` in the JSON report. A single
+non-whitelisted subtitle is kept unless `-e`; several non-whitelisted
+subtitles are all removed. `-e` purges even the last non-whitelisted
+audio/subtitle track. Cover-art video streams are always removed. Pure
 `-c copy` remux — never re-encodes. Verified by duration, size and
 stream-count gates. Only `.mkv`/`.mp4` are processed; broadcast dumps
 (`.ts/.mts/.m2ts/.mpg/.mpeg`) are skipped — clean would drop their
@@ -143,16 +158,23 @@ space. `-json` emits the same machine-readable report schema as `convert`
 ### ac3
 
 ```
-mediatool ac3 [-b 448000] [-l lang] [-i list] [-n] [-json] <dir|file>
+mediatool ac3 [-b 448000] [-l lang] [-w cs,en] [-i list] [-n] [-json] <dir|file>
 ```
 
 For audio in DTS/TrueHD/FLAC without an AC3 track of the same language,
-appends an AC3 640k track (video and everything else copied). An existing
-AC3 track counts as "already converted" for its language unless it is a
-commentary track, below `-b` (bit/s, so the default 448000 = 448 kbps), or
-has an unknown bitrate with fewer than 6 channels. E-AC3 is never converted
-(both playback targets decode it). `-json` emits the same machine-readable
-report schema as `convert` (command `ac3`).
+appends an AC3 640k track (video and everything else copied). The AC3
+compatibility rule is strict: an existing same-language AC3 track counts as
+"already converted" unless it is a commentary track, below `-b` (bit/s, so
+the default 448000 = 448 kbps), or has an unknown bitrate with fewer than 6
+channels. E-AC3 is neither converted nor counted as an AC3 track (both
+playback targets decode it natively), so a DTS/TrueHD/FLAC track paired
+with a same-language E-AC3 still gets an AC3 track appended. `-l lang`
+only processes files containing at least one audio track of that language.
+`-w cs,en` restricts AC3 planning to audio tracks that `clean` keeps under
+the same whitelist (`-w` empty = all tracks); pass the same languages to
+`clean -l` and `ac3 -w` so removed tracks never receive AC3 copies and
+every kept track does. `-json` emits the same machine-readable report
+schema as `convert` (command `ac3`).
 
 ### analyze
 
@@ -163,10 +185,13 @@ mediatool analyze [-p movie|tv|tablet|camera|lowq] [-c hevc|av1]
 
 Read-only planner for the library-touching commands: probes each media file
 once (no encoder probing and no GPU work) and reports what `convert`
-(preset/codec, forced off), `clean` (whitelist from `-l`, sole tracks kept)
-and `ac3` (min bitrate 448000, no language gate) would do, including each
-command's ignore files (the shared ignore file and `-i` apply to all three).
-Cover-art video streams count as cleanable. `-json` prints one document on
+(preset/codec, forced off), `clean` (whitelist from `-l`, keeping one audio
+track when none is whitelisted and keeping sole tracks) and `ac3` (min
+bitrate 448000, no language gate, restricted to audio tracks surviving
+`clean` under the same `-l` whitelist; an empty whitelist means no
+filtering and E-AC3 never satisfies the AC3 verdict) would do, including
+each command's ignore files (the shared ignore file and `-i` apply to all
+three). Cover-art video streams count as cleanable. `-json` prints one document on
 stdout (`schema_version`, `version`, `command: "analyze"`, `dry_run: true`,
 `target`, `elapsed_seconds`, a `summary` with
 `files`/`convertible`/`cleanable`/`ac3_needed`/`ignored`/`failed` and one

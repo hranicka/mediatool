@@ -63,6 +63,27 @@ func streamJSON(codec, ctype, lang, extra string) string {
 	return "{" + strings.Join(parts, ",") + "}"
 }
 
+func audioStreamJSON(codec, lang string, channels int, bitrate string, defaultTrack bool) string {
+	def := 0
+	if defaultTrack {
+		def = 1
+	}
+	parts := []string{
+		`"index":0`,
+		fmt.Sprintf(`"codec_name":"%s"`, codec),
+		`"codec_type":"audio"`,
+		fmt.Sprintf(`"channels":%d`, channels),
+		fmt.Sprintf(`"disposition":{"attached_pic":0,"default":%d}`, def),
+	}
+	if bitrate != "" {
+		parts = append(parts, fmt.Sprintf(`"bit_rate":"%s"`, bitrate))
+	}
+	if lang != "" {
+		parts = append(parts, fmt.Sprintf(`"tags":{"language":"%s"}`, lang))
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
 func coverJSON() string {
 	return `{"index":1,"codec_name":"mjpeg","codec_type":"video","disposition":{"attached_pic":1}}`
 }
@@ -577,5 +598,181 @@ func TestPlanTracksKeepsOriginalLanguageAliases(t *testing.T) {
 	}
 	if len(plan.RemoveSubtitles) != 1 || plan.RemoveSubtitles[0].Lang != "German" {
 		t.Errorf("remove_subtitles = %+v, want only German", plan.RemoveSubtitles)
+	}
+}
+
+func audioStream(codec, lang, bitrate string, channels int, defaultTrack bool) probe.Stream {
+	disp := probe.Disposition{}
+	if defaultTrack {
+		disp.Default = 1
+	}
+	return probe.Stream{
+		CodecName: codec, CodecType: probe.TypeAudio, BitRate: bitrate, Channels: channels,
+		Disposition: disp, Tags: probe.Tags{Language: lang},
+	}
+}
+
+func TestPlanTracksForeignAudioKeepsPreferred(t *testing.T) {
+	video := probe.Stream{CodecName: "h264", CodecType: probe.TypeVideo}
+	wl := media.ExpandWhitelist([]string{"cs", "en"})
+	cases := []struct {
+		name        string
+		audio       []probe.Stream
+		wantOrdinal int
+		wantCodec   string
+	}{
+		{
+			name: "default disposition wins",
+			audio: []probe.Stream{
+				audioStream("aac", "fre", "640000", 6, false),
+				audioStream("ac3", "fre", "384000", 2, true),
+			},
+			wantOrdinal: 1, wantCodec: "ac3",
+		},
+		{
+			name: "more channels wins",
+			audio: []probe.Stream{
+				audioStream("aac", "fre", "640000", 2, false),
+				audioStream("ac3", "fre", "384000", 6, false),
+			},
+			wantOrdinal: 1, wantCodec: "ac3",
+		},
+		{
+			name: "higher bitrate wins",
+			audio: []probe.Stream{
+				audioStream("aac", "fre", "384000", 6, false),
+				audioStream("ac3", "fre", "640000", 6, false),
+			},
+			wantOrdinal: 1, wantCodec: "ac3",
+		},
+		{
+			name: "lowest ordinal wins on a tie",
+			audio: []probe.Stream{
+				audioStream("aac", "fre", "640000", 6, false),
+				audioStream("ac3", "fre", "640000", 6, false),
+			},
+			wantOrdinal: 0, wantCodec: "aac",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &probe.Info{Streams: append([]probe.Stream{video}, tc.audio...)}
+			plan := PlanFile(info, wl, false)
+			if plan.NoRealVideo {
+				t.Fatal("unexpected no real video")
+			}
+			if plan.keep.audio != 1 {
+				t.Errorf("kept audio = %d, want 1", plan.keep.audio)
+			}
+			if len(plan.RemoveAudio) != 1 || plan.RemoveAudio[0].Ordinal == tc.wantOrdinal {
+				t.Fatalf("remove_audio = %+v, want only the other track", plan.RemoveAudio)
+			}
+			removed := plan.RemoveAudio[0].Ordinal
+			if len(plan.SoleKept) != 1 || plan.SoleKept[0].Ordinal != tc.wantOrdinal || plan.SoleKept[0].Codec != tc.wantCodec {
+				t.Errorf("sole_kept = %+v, want ordinal %d (%s)", plan.SoleKept, tc.wantOrdinal, tc.wantCodec)
+			}
+			if len(plan.SoleKeptLines) != 1 || !strings.Contains(plan.SoleKeptLines[0], "only kept audio track") {
+				t.Errorf("sole_kept lines = %v", plan.SoleKeptLines)
+			}
+			if len(plan.Lines) != 1 || !strings.Contains(plan.Lines[0], fmt.Sprintf("remove audio #%d", removed)) {
+				t.Errorf("lines = %v, want only the removal", plan.Lines)
+			}
+			if !hasPair(plan.RemoveArgs, "-map", fmt.Sprintf("-0:a:%d", removed)) {
+				t.Errorf("remove args missing the dropped track: %v", plan.RemoveArgs)
+			}
+			if hasPair(plan.RemoveArgs, "-map", fmt.Sprintf("-0:a:%d", tc.wantOrdinal)) {
+				t.Errorf("kept track must not be removed: %v", plan.RemoveArgs)
+			}
+		})
+	}
+}
+
+func TestPlanTracksWhitelistedAudioRemovesAllForeign(t *testing.T) {
+	info := &probe.Info{Streams: []probe.Stream{
+		{CodecName: "h264", CodecType: probe.TypeVideo},
+		audioStream("ac3", "ces", "640000", 6, true),
+		audioStream("aac", "fra", "192000", 2, false),
+		audioStream("dts", "ger", "1536000", 6, false),
+	}}
+	wl := media.ExpandWhitelist([]string{"cs", "en"})
+	plan := PlanFile(info, wl, false)
+	if len(plan.RemoveAudio) != 2 || plan.keep.audio != 1 {
+		t.Errorf("remove_audio = %+v keep=%d, want both foreign removed", plan.RemoveAudio, plan.keep.audio)
+	}
+	if len(plan.SoleKept) != 0 || len(plan.SoleKeptLines) != 0 {
+		t.Errorf("whitelisted audio must not produce sole notices: %+v / %v", plan.SoleKept, plan.SoleKeptLines)
+	}
+}
+
+func TestPlanTracksSingleForeignAndPurgeSole(t *testing.T) {
+	video := probe.Stream{CodecName: "h264", CodecType: probe.TypeVideo}
+	wl := media.ExpandWhitelist([]string{"cs", "en"})
+	info := &probe.Info{Streams: []probe.Stream{
+		video,
+		audioStream("aac", "rus", "192000", 2, false),
+		{CodecName: "subrip", CodecType: probe.TypeSubtitle, Tags: probe.Tags{Language: "rus"}},
+	}}
+
+	kept := PlanFile(info, wl, false)
+	if len(kept.RemoveAudio) != 0 || kept.keep.audio != 1 {
+		t.Errorf("single foreign audio must stay: %+v keep=%d", kept.RemoveAudio, kept.keep.audio)
+	}
+	if len(kept.SoleKept) != 2 ||
+		kept.SoleKept[0] != (TrackRef{Ordinal: 0, Lang: "rus", Codec: "aac"}) ||
+		kept.SoleKept[1] != (TrackRef{Ordinal: 0, Lang: "rus", Codec: "subrip"}) {
+		t.Errorf("sole_kept = %+v", kept.SoleKept)
+	}
+	if len(kept.SoleKeptLines) != 2 ||
+		!strings.Contains(kept.SoleKeptLines[0], "sole audio track") ||
+		!strings.Contains(kept.SoleKeptLines[1], "sole subtitle track") {
+		t.Errorf("sole_kept lines = %v", kept.SoleKeptLines)
+	}
+	if len(kept.Lines) != 0 {
+		t.Errorf("sole keep must not be a removal line: %v", kept.Lines)
+	}
+
+	// multiple foreign audio tracks, purgeSole removes them all
+	multi := &probe.Info{Streams: []probe.Stream{
+		video,
+		audioStream("truehd", "fra", "", 6, true),
+		audioStream("eac3", "fra", "768000", 6, false),
+	}}
+	purged := PlanFile(multi, wl, true)
+	if len(purged.RemoveAudio) != 2 || purged.keep.audio != 0 {
+		t.Errorf("purgeSole remove_audio = %+v keep=%d, want all removed", purged.RemoveAudio, purged.keep.audio)
+	}
+	if len(purged.SoleKept) != 0 || len(purged.SoleKeptLines) != 0 {
+		t.Errorf("purgeSole must not keep tracks: %+v / %v", purged.SoleKept, purged.SoleKeptLines)
+	}
+}
+
+func TestCleanForeignAudioKeepsPreferred(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "multi.mkv")
+	writeFile(t, src, 1_000_000)
+
+	srcJSON := fmt.Sprintf(`{"streams":[%s,%s,%s],"format":{"duration":"600.0","size":"1000000","bit_rate":"8000000"}}`,
+		streamJSON("h264", "video", "", ""),
+		audioStreamJSON("aac", "ger", 2, "192000", false),
+		audioStreamJSON("ac3", "fra", 6, "640000", true))
+	ff := &fakeFF{probeFor: func(src string) (string, bool) {
+		if strings.HasSuffix(filepath.Base(src), ".tmp") {
+			return remuxJSON(1, 0), true
+		}
+		return srcJSON, true
+	}, remuxSize: 500_000}
+	out := &bytes.Buffer{}
+	tl := newTestTool(t, dir, ff, &Config{Target: dir, Langs: "cs,en"}, out)
+	tl.processFile(1, 1, src)
+
+	if tl.cleaned != 1 || tl.failed != 0 {
+		t.Fatalf("counters: cleaned=%d failed=%d out=%s", tl.cleaned, tl.failed, out.String())
+	}
+	args := ff.remuxLog[0]
+	if !hasPair(args, "-map", "-0:a:0") || hasPair(args, "-map", "-0:a:1") {
+		t.Errorf("remux must drop only the non-preferred border track: %v", args)
+	}
+	if !strings.Contains(out.String(), "only kept audio track") {
+		t.Errorf("preferred-track notice missing: %s", out.String())
 	}
 }

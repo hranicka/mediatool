@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/hranicka/mediatool/internal/backup"
+	"github.com/hranicka/mediatool/internal/clean"
 	"github.com/hranicka/mediatool/internal/cli"
 	"github.com/hranicka/mediatool/internal/gates"
 	"github.com/hranicka/mediatool/internal/ignore"
@@ -31,14 +32,15 @@ import (
 
 // Config holds the ac3 subcommand settings.
 type Config struct {
-	Target   string
-	MinBR    int
-	GateLang string
-	Ignores  []string
-	DryRun   bool
-	NoBackup bool
-	Verbose  bool
-	JSON     bool
+	Target    string
+	MinBR     int
+	GateLang  string
+	KeepLangs string
+	Ignores   []string
+	DryRun    bool
+	NoBackup  bool
+	Verbose   bool
+	JSON      bool
 }
 
 type tool struct {
@@ -100,6 +102,7 @@ func Run(args []string) error {
 	var verbose bool
 	fs.IntVar(&cfg.MinBR, "b", 448000, "minimal bitrate (bit/s, default 448000 = 448 kbps) of an existing AC3 track to count as a valid conversion")
 	fs.StringVar(&cfg.GateLang, "l", "", "only process files containing at least one audio track of this language")
+	fs.StringVar(&cfg.KeepLangs, "w", "", "only append AC3 for audio tracks the clean whitelist would keep (comma-separated languages; empty = all tracks)")
 	fs.Var(cli.Ignores{Dst: &cfg.Ignores}, "i", "comma-separated substrings to ignore (also read from the dot ignore files)")
 	fs.BoolVar(&cfg.DryRun, "n", false, "dry run: list what would be converted")
 	fs.BoolVar(&cfg.NoBackup, "no-backup", false, "replace files in place without keeping .old backups (the originals are removed)")
@@ -162,6 +165,9 @@ func (t *tool) runAll() error {
 	}
 	if t.cfg.GateLang != "" {
 		kvs = append(kvs, ui.Pair("Language gate", t.cfg.GateLang))
+	}
+	if t.cfg.KeepLangs != "" {
+		kvs = append(kvs, ui.Pair("Keep languages", t.cfg.KeepLangs+" (+ no/und tags)"))
 	}
 	backupNote := "keep .old"
 	if t.cfg.NoBackup {
@@ -230,16 +236,29 @@ type PlanEntry struct {
 }
 
 // PlanCompat classifies a probed file's audio tracks with the ac3
+// command's rules, considering every audio track (nil keep). See
+// PlanCompatKept for the keep-filtered variant.
+func PlanCompat(info *probe.Info, minBR int) []PlanEntry {
+	return PlanCompatKept(info, minBR, nil)
+}
+
+// PlanCompatKept classifies a probed file's audio tracks with the ac3
 // command's rules: an existing AC3 track marks a language valid unless it
 // is a commentary or below minBR (bit/s; a bitrate-less AC3 with fewer
-// than 6 channels never counts). Returns one entry per DTS/TrueHD/FLAC
-// language without a valid same-language AC3, ordered by language for a
-// deterministic plan. Used by the ac3 command and by convert's `ac3`
-// audio target.
-func PlanCompat(info *probe.Info, minBR int) []PlanEntry {
+// than 6 channels never counts). When keep is non-nil only audio streams
+// whose per-type ordinal is in keep participate — both AC3 validity and
+// DTS/TrueHD/FLAC candidates — so a removed track can never validate a
+// kept one. Returns one entry per kept DTS/TrueHD/FLAC language without a
+// valid kept same-language AC3, ordered by language for a deterministic
+// plan. E-AC3 never validates and is never a candidate. Used by the ac3
+// command, convert's `ac3` audio target and analyze.
+func PlanCompatKept(info *probe.Info, minBR int, keep map[int]bool) []PlanEntry {
 	valid := map[string]bool{}
 	bad := map[string]PlanEntry{}
 	for _, ta := range info.ByType()[probe.TypeAudio] {
+		if keep != nil && !keep[ta.Ordinal] {
+			continue
+		}
 		lang := strings.ToLower(ta.Stream.Tags.Language)
 		switch ta.Stream.CodecName {
 		case "ac3":
@@ -276,6 +295,23 @@ func PlanCompat(info *probe.Info, minBR int) []PlanEntry {
 		out = append(out, bad[l])
 	}
 	return out
+}
+
+// keptAudioOrdinals returns the audio ordinals that clean.PlanTracks keeps
+// under whitelist.
+func keptAudioOrdinals(info *probe.Info, whitelist []string) map[int]bool {
+	tp := clean.PlanTracks(info, whitelist, false)
+	removed := make(map[int]bool, len(tp.RemoveAudio))
+	for _, o := range tp.RemoveAudio {
+		removed[o] = true
+	}
+	keep := map[int]bool{}
+	for _, ta := range info.ByType()[probe.TypeAudio] {
+		if !removed[ta.Ordinal] {
+			keep[ta.Ordinal] = true
+		}
+	}
+	return keep
 }
 
 // CountTracks returns the number of audio streams and how many of them
@@ -316,8 +352,12 @@ func (t *tool) processFile(i, n int, path string) {
 	}
 
 	// classify audio: DTS/TrueHD/FLAC languages without a valid same-language
-	// AC3 track need a compatibility copy (see PlanCompat for the rules)
-	toConvert := PlanCompat(info, t.cfg.MinBR)
+	// AC3 track need a compatibility copy (see PlanCompatKept for the rules)
+	var keep map[int]bool
+	if t.cfg.KeepLangs != "" {
+		keep = keptAudioOrdinals(info, media.ExpandWhitelist(strings.Split(t.cfg.KeepLangs, ",")))
+	}
+	toConvert := PlanCompatKept(info, t.cfg.MinBR, keep)
 	if len(toConvert) == 0 {
 		t.rep.OK(i, n, path, "nothing to convert")
 		t.untouched++

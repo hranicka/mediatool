@@ -370,20 +370,46 @@ type TrackPlan struct {
 }
 
 // PlanTracks classifies audio and subtitle tracks against the whitelist —
-// the clean command's rules, shared with convert's -l cleanup: a track
-// whose language is outside the whitelist is removed, unless it is the
-// only track of its type and purgeSole is false.
+// the clean command's rules, shared with convert's -l cleanup. Tracks whose
+// language is outside the whitelist are removed when at least one audio
+// track is whitelisted; otherwise one audio track is kept unless purgeSole
+// (the only track for a single-track file, else the preferred track: default
+// disposition, more channels, higher bitrate, lowest ordinal). Subtitles
+// keep the only track unless purgeSole, and remove every foreign track when
+// several exist.
 func PlanTracks(info *probe.Info, whitelist []string, purgeSole bool) TrackPlan {
 	src := countStreams(info)
 	plan := TrackPlan{KeptAudio: src.audio, KeptSubs: src.subtitle}
-	for _, ta := range info.ByType()[probe.TypeAudio] {
+	audio := info.ByType()[probe.TypeAudio]
+
+	hasWhitelistedAudio := false
+	for _, ta := range audio {
+		if media.LangKept(ta.Stream.Tags.Language, whitelist) {
+			hasWhitelistedAudio = true
+			break
+		}
+	}
+	keepAudio := -1
+	if !hasWhitelistedAudio && src.audio > 0 && !purgeSole {
+		if src.audio == 1 {
+			keepAudio = 0
+		} else {
+			keepAudio = preferredAudioIndex(audio)
+		}
+	}
+
+	for i, ta := range audio {
 		lang := ta.Stream.Tags.Language
 		ref := TrackRef{Ordinal: ta.Ordinal, Lang: lang, Codec: ta.Stream.CodecName}
 		if media.LangKept(lang, whitelist) {
 			continue
 		}
-		if src.audio == 1 && !purgeSole {
-			plan.SoleKept = append(plan.SoleKept, fmt.Sprintf("keep audio #%d (%s, lang '%s') - sole audio track", ta.Ordinal, ta.Stream.CodecName, media.LangDisplay(lang)))
+		if i == keepAudio {
+			msg := fmt.Sprintf("keep audio #%d (%s, lang '%s') - only kept audio track", ta.Ordinal, ta.Stream.CodecName, media.LangDisplay(lang))
+			if src.audio == 1 {
+				msg = fmt.Sprintf("keep audio #%d (%s, lang '%s') - sole audio track", ta.Ordinal, ta.Stream.CodecName, media.LangDisplay(lang))
+			}
+			plan.SoleKept = append(plan.SoleKept, msg)
 			plan.SoleKeptRefs = append(plan.SoleKeptRefs, ref)
 			continue
 		}
@@ -409,6 +435,35 @@ func PlanTracks(info *probe.Info, whitelist []string, purgeSole bool) TrackPlan 
 		plan.KeptSubs--
 	}
 	return plan
+}
+
+// preferredAudioIndex picks the audio track to keep when every audio track is
+// outside the whitelist: default disposition flag first, then more channels,
+// then higher bitrate, then the lowest ordinal.
+func preferredAudioIndex(tracks []probe.Typed) int {
+	best := 0
+	for i := 1; i < len(tracks); i++ {
+		if betterAudio(tracks[i], tracks[best]) {
+			best = i
+		}
+	}
+	return best
+}
+
+// betterAudio reports whether a is preferred over b under the deterministic
+// keep-one track order.
+func betterAudio(a, b probe.Typed) bool {
+	ad, bd := a.Stream.Disposition.Default != 0, b.Stream.Disposition.Default != 0
+	if ad != bd {
+		return ad
+	}
+	if a.Stream.Channels != b.Stream.Channels {
+		return a.Stream.Channels > b.Stream.Channels
+	}
+	if ab, bb := a.Stream.BitRateInt(), b.Stream.BitRateInt(); ab != bb {
+		return ab > bb
+	}
+	return a.Ordinal < b.Ordinal
 }
 
 // FilePlan is the complete clean decision for one probed file: cover-art
